@@ -4,6 +4,7 @@
 #include <opencv2/core/persistence.hpp>
 
 #include <algorithm>
+#include <fstream>
 #include <functional>
 #include <numeric>
 
@@ -11,6 +12,8 @@ namespace omaface {
 
 std::vector<Appearance> readGallery(const std::string& path) {
   std::vector<Appearance> out;
+  // Nothing enrolled yet is not an error worth OpenCV's log line.
+  if (!std::ifstream(path).good()) return out;
   try {
     cv::FileStorage fs(path, cv::FileStorage::READ);
     if (!fs.isOpened()) return out;
