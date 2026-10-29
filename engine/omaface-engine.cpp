@@ -104,6 +104,7 @@ struct Config {
   bool rgbFallback = true;      // no IR camera: use the regular webcam
   bool headTurns = false;       // webcam: also ask for random head turns (strictest)
   double thresholdRgb = 0.60;  // webcam genuine scores measured 0.78-0.88
+  int rotate = 0;               // degrees the camera is turned clockwise (a monitor on its side)
 };
 
 bool parseBool(const std::string& v, bool fallback) {
@@ -146,6 +147,10 @@ Config loadConfig() {
       else if (k == "timeout_lock") c.timeoutLock = std::clamp(std::stod(v), 1.0, 15.0);
       else if (k == "timeout_login") c.timeoutLogin = std::clamp(std::stod(v), 1.0, 15.0);
       else if (k == "min_face_width") c.minFaceWidth = std::clamp(std::stoi(v), 30, 300);
+      else if (k == "rotate") {
+        int r = std::stoi(v);
+        if (r == 0 || r == 90 || r == 180 || r == 270) c.rotate = r;
+      }
     } catch (...) {
       // A malformed value keeps the default rather than failing open or closed.
     }
@@ -162,6 +167,7 @@ struct CameraInfo {
   uint32_t width = 0, height = 0;
   int score = 0;  // higher = more certainly the IR camera
   bool ir = true; // false: a regular colour webcam (see rgb_fallback)
+  int rotate = 0; // from the config: frames are turned upright by this much
 };
 
 bool xioctl(int fd, unsigned long req, void* arg) {
@@ -260,7 +266,7 @@ bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false
   return ok;
 }
 
-bool findCamera(const Config& cfg, CameraInfo& out) {
+bool findDevice(const Config& cfg, CameraInfo& out) {
   if (cfg.device != "auto") return inspectDevice(cfg.device, out, true);
   bool any = false;
   for (int i = 0; i < 64; i++) {
@@ -275,6 +281,12 @@ bool findCamera(const Config& cfg, CameraInfo& out) {
   for (int i = 0; i < 64; i++)
     if (inspectDevice("/dev/video" + std::to_string(i), out, false, true)) return true;
   return false;
+}
+
+bool findCamera(const Config& cfg, CameraInfo& out) {
+  bool found = findDevice(cfg, out);
+  out.rotate = cfg.rotate;
+  return found;
 }
 
 class Camera {
@@ -297,6 +309,7 @@ class Camera {
     }
     fourcc_ = info.fourcc;
     ir_ = info.ir;
+    rotate_ = info.rotate;
     width_ = fmt.fmt.pix.width;
     height_ = fmt.fmt.pix.height;
     uint32_t bpp = fourcc_ == V4L2_PIX_FMT_GREY ? 1 : 2;
@@ -331,17 +344,19 @@ class Camera {
     // region between scans), or the first time, the middle of the frame.
     if (ir_) {
       cv::Rect last = region();
+      cv::Size up = upright();
       if (last.area() >= 48 * 48 && (last & cv::Rect(0, 0, width_, height_)) == last) meter(last);
-      else meter(cv::Rect(width_ / 4, height_ / 5, width_ / 2, height_ * 3 / 5));
+      else meter(toSensor(cv::Rect(up.width / 4, up.height / 5, up.width / 2, up.height * 3 / 5)));
     }
     return true;
   }
 
   // Keep the exposure metered on the face as it moves; a region that still
   // mostly covers it is left alone.
-  void followFace(const cv::Rect& face) {
+  void followFace(const cv::Rect& uprightFace) {
     if (!ir_ || !meterable_) return;
     searching_ = 0;
+    cv::Rect face = toSensor(uprightFace);
     cv::Rect overlap = face & metered_;
     if (overlap.area() < 0.6 * face.area() || metered_.area() > 3 * face.area()) meter(face);
   }
@@ -356,9 +371,9 @@ class Camera {
   void searchFace() {
     const int kHold = 18;  // lit frames
     if (!ir_ || !meterable_ || ++searching_ % kHold != 0) return;
-    const int w = width_, h = height_;
+    const int w = upright().width, h = upright().height;
     const cv::Rect places[] = {cv::Rect(w / 4, h * 2 / 5, w / 2, h * 3 / 5), cv::Rect(w / 4, h / 5, w / 2, h * 3 / 5)};
-    meter(places[(searching_ / kHold - 1) % 2]);
+    meter(toSensor(places[(searching_ / kHold - 1) % 2]));
   }
 
   // Returns false on timeout or error. `out` is always greyscale; `colour`,
@@ -403,16 +418,49 @@ class Camera {
         y16Bits_ = std::max(y16Bits_, bits);
         wide.convertTo(out, CV_8U, 255.0 / ((1 << y16Bits_) - 1));
       }
+      if (ok && rotate_) {
+        turnUpright(out);
+        if (colour && !ir_) turnUpright(*colour);
+      }
       if (ok && ir_ && colour) cv::cvtColor(out, *colour, cv::COLOR_GRAY2BGR);
     }
     xioctl(fd_, VIDIOC_QBUF, &buf);
     return ok;
   }
 
+  // The camera's own width, turned or not: faces keep their size in pixels.
   uint32_t width() const { return width_; }
   bool ir() const { return ir_; }
 
  private:
+  // A camera turned on its side or upside down (rotate=, say on a monitor
+  // standing vertically): frames are turned upright as they arrive, so the
+  // face models and everything after them only ever see upright faces.
+  void turnUpright(cv::Mat& m) const {
+    cv::Mat turned;
+    if (rotate_ == 90) cv::rotate(m, turned, cv::ROTATE_90_CLOCKWISE);
+    else if (rotate_ == 180) cv::rotate(m, turned, cv::ROTATE_180);
+    else if (rotate_ == 270) cv::rotate(m, turned, cv::ROTATE_90_COUNTERCLOCKWISE);
+    else return;
+    m = turned;
+  }
+
+  cv::Size upright() const {
+    return rotate_ == 90 || rotate_ == 270 ? cv::Size(height_, width_) : cv::Size(width_, height_);
+  }
+
+  // A rectangle in the upright frame, in the camera's own coordinates, which
+  // is where it meters.
+  cv::Rect toSensor(const cv::Rect& r) const {
+    const int w = width_, h = height_;
+    switch (rotate_) {
+      case 90: return {r.y, h - r.x - r.width, r.height, r.width};
+      case 180: return {w - r.x - r.width, h - r.y - r.height, r.width, r.height};
+      case 270: return {w - r.y - r.height, r.x, r.height, r.width};
+      default: return r;
+    }
+  }
+
   // UVC 1.5 cameras, many IR modules among them, meter auto-exposure on a
   // region of interest. Left as it powers up, one metered a 1x1 spot in the
   // dark top-left corner and blew a face at arm's length out to white, with
@@ -478,6 +526,7 @@ class Camera {
   bool streaming_ = false;
   uint32_t fourcc_ = V4L2_PIX_FMT_GREY;
   bool ir_ = true;
+  int rotate_ = 0;
   int y16Bits_ = 10;
   uint32_t width_ = 0, height_ = 0, stride_ = 0;
   std::vector<std::pair<void*, size_t>> buffers_;

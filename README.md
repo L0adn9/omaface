@@ -221,6 +221,7 @@ omaface enable|disable lock login sudo polkit
 omaface set attention on|off
 omaface set confirm on|off  ask first for sudo and system prompts
 omaface set rgb_fallback on|off
+omaface set rotate 90       a camera turned on its side (0, 90, 180 or 270)
 omaface cameras             cameras on this machine and which one is used
 omaface emitter             check that the IR light comes on
 omaface doctor              check every part
@@ -232,6 +233,9 @@ omaface uninstall           put everything back the way Omarchy had it
 
 * **No camera found**: `omaface cameras`. If your IR camera is listed but not
   picked: `omaface set device /dev/videoN`.
+* **Camera on a vertical monitor (turned sideways)**: `omaface set rotate 90`
+  (or 270, whichever finds your face in `omaface test`), then
+  `omaface enroll`.
 * **"No face found" all the time with an IR camera**: `omaface emitter`. Many
   Lenovo, Dell and HP laptops keep the IR light off until it is switched on
   once: `omarchy pkg aur add linux-enable-ir-emitter`, then

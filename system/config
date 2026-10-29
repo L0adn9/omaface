@@ -41,3 +41,8 @@ threshold_rgb=0.60
 
 # IR camera: auto picks the greyscale camera named "IR".
 device=auto
+
+# A camera mounted sideways or upside down (on a monitor standing vertically):
+# how far it is turned clockwise, 0, 90, 180 or 270. If 90 finds no face,
+# try 270.
+rotate=0

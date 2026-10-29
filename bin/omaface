@@ -47,7 +47,7 @@ Usage: omaface <command>
   enable  <place...|all>     use omaFace for: lock login sudo polkit
   disable <place...|all>     stop using omaFace there (password only)
   set <key> <value>          attention on|off, confirm on|off, head_turns on|off, threshold, match_frames,
-                             timeout_{sudo,polkit,lock,login,choose}
+                             timeout_{sudo,polkit,lock,login,choose}, rotate 0|90|180|270
   settings                   open the omaFace settings window
   doctor                     check every part of the installation
   sync                       rebuild the shell plugin after an Omarchy update
@@ -168,7 +168,7 @@ cmd_status() {
   local count
   count=$(appearance_count "$user")
   echo "omaFace for $user"
-  echo "  camera       $("$LIB/omaface-engine" probe 2>/dev/null | cut -f2 || echo none)$([[ $(camera_kind) == webcam ]] && echo "  (no IR camera: regular webcam with anti-spoofing)")"
+  echo "  camera       $("$LIB/omaface-engine" probe 2>/dev/null | cut -f2 || echo none)$([[ $(camera_kind) == webcam ]] && echo "  (no IR camera: regular webcam with anti-spoofing)")$([[ $(conf_get rotate 0) != 0 ]] && echo "  (turned $(conf_get rotate 0)°)")"
   echo "  service      $(socket_active && echo ready || echo stopped)"
   echo "  appearances  $count"
   "$LIB/omaface-engine" list "$user" 2>/dev/null | tr '{' '\n' | sed -n 's/.*"name":"\([^"]*\)","created":"\([^"]*\)".*/\1  \2/p' |
@@ -319,6 +319,7 @@ cmd_set() {
     attention | confirm | rgb_fallback | head_turns) [[ $value == on || $value == off ]] || die "$key must be on or off" ;;
     threshold_rgb) [[ $value =~ ^0\.[3-9][0-9]*$ ]] || die "threshold_rgb must be between 0.30 and 0.99" ;;
     timeout_choose) [[ $value =~ ^([5-9]|[1-9][0-9]|1[01][0-9]|120)$ ]] || die "timeout_choose must be 5-120 seconds" ;;
+    rotate) [[ $value =~ ^(0|90|180|270)$ ]] || die "rotate must be 0, 90, 180 or 270 (how far the camera is turned clockwise)" ;;
     device) [[ $value == auto || $value =~ ^/dev/(video[0-9]+|v4l/by-(id|path)/[A-Za-z0-9._:-]+)$ ]] || die "device must be auto or a /dev/video path" ;;
     *) die "unknown setting '$key'" ;;
   esac
