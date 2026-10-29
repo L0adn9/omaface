@@ -512,6 +512,70 @@ Item {
 
           PanelSeparator { foreground: root.foreground }
 
+          // A camera mounted sideways or upside down, say on a monitor standing
+          // vertically: how far it is turned clockwise.
+          Column {
+            width: parent.width
+            spacing: Style.space(12)
+
+            PanelSectionHeader {
+              width: parent.width
+              text: "CAMERA"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.space(2)
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: "Rotation"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+
+              Text {
+                width: parent.width
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: "For a camera turned on its side, like on a vertical monitor. If 90° finds no face, try 270°"
+                color: root.foreground
+                opacity: 0.5
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+
+            ButtonGroup {
+              options: [
+                { value: "0", label: "0°" },
+                { value: "90", label: "90°" },
+                { value: "180", label: "180°" },
+                { value: "270", label: "270°" }
+              ]
+              value: String(root.status.rotate || 0)
+              enabled: root.status.installed === true && !actionProc.running
+              opacity: enabled ? 1 : 0.55
+              focusable: false
+              foreground: root.foreground
+              background: root.background
+              accent: root.accent
+              fontFamily: root.fontFamily
+              fontSize: Style.font.bodySmall
+              onChanged: function(value) {
+                if (value !== String(root.status.rotate || 0))
+                  root.run(["set", "rotate", value], value === "0" ? "Camera upright" : "Camera turned " + value + "°")
+              }
+            }
+          }
+
+          PanelSeparator { foreground: root.foreground }
+
           Column {
             width: parent.width
             spacing: Style.space(10)
