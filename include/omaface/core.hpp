@@ -193,12 +193,20 @@ struct Sensors {
 };
 Sensors sensors(FaceModels& models, Attention* attention);
 
-// One new appearance: a few straight-ahead samples, then the head moving in
-// a circle to fill 24 segments of angles. The platform owns the camera and
+// One new appearance: the head held straight ahead for a moment, then moving
+// in a circle to fill 24 segments of angles. The platform owns the camera and
 // the screen; it passes every usable frame with what the detector found.
 class Enrollment {
  public:
   static const int kSegments = 24;
+  static constexpr float kFillAt = 0.12f;  // the turn a segment needs
+
+  // How far a pose is turned from the centre, evened out over directions
+  // (pitch counts more than yaw, looking up more again).
+  static cv::Point2f turn(cv::Point2f pose, cv::Point2f center);
+  // The segment a turn points to: 0 = up, clockwise as seen on screen
+  // (mirrored, like a selfie), so 6 is the person's right.
+  static int segmentOf(cv::Point2f turn);
 
   Enrollment(const Sensors& sensors, bool ir, int minFace);
   // Returns the hint to show for this frame.
@@ -207,12 +215,15 @@ class Enrollment {
   int filledCount() const;
   const std::vector<int>& filled() const { return filled_; }
   size_t frontalCount() const { return frontal_.size(); }
+  bool hasCenter() const { return haveCenter_; }
+  cv::Point2f center() const { return center_; }
   // When complete or out of time: "" and the appearance (features, head
   // pose, gaze, kind; the caller names and dates it), or what went wrong.
   std::string result(Appearance& out) const;
 
  private:
   bool eyesOpenNow(const cv::Mat& bgr, const Face& f, double t);
+  void takeCenter(cv::Point2f pose, double t);
 
   Sensors sensors_;
   bool ir_;
@@ -222,6 +233,7 @@ class Enrollment {
   bool haveCenter_ = false;
   cv::Point2f center_{0, 0};
   std::vector<cv::Point2f> centerSamples_;
+  std::vector<double> centerTimes_;
   std::vector<float> gazeYaws_, gazePitches_;
   bool frontalSeen_ = false;
   double frontalStart_ = 0;
