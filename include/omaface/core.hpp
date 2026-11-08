@@ -85,6 +85,8 @@ class Attention {
   static float eyesOpenAt(bool ir) { return ir ? kEyesOpenIr : kEyesOpenWebcam; }
   // "ok", "head" (turned away), "eyes" (closed) or "away" (eyes on
   // something other than the screen: a phone, a lap, another room).
+  // "models" when a reading is not a number: NaN fails every comparison,
+  // so it would otherwise come out "ok".
   std::string check(const cv::Mat& bgr, const Face& f, const Appearance& a, bool ir);
   cv::Point2f gaze(const cv::Mat& bgr, const Face& f);
   float eyesOpen(const cv::Mat& bgr, const Face& f);
@@ -148,7 +150,9 @@ class Verifier {
 
   // One usable frame at time t (seconds). Returns what the person should
   // see: "noface", "nomatch", "attention", "notlive", "face"; "match" when
-  // the run is complete; "notenrolled" for a face with nothing enrolled.
+  // the run is complete; "notenrolled" for a face with nothing enrolled;
+  // "models" when a model gave something other than a number, which ends
+  // the scan (the outcome is then "error models": ask for the password).
   std::string verify(const cv::Mat& bgr, double t);
   // The same decision on an observation measured elsewhere (tests).
   std::string judge(const Observation& o, double t);
@@ -175,7 +179,7 @@ class Verifier {
   Observation last_;
 
   int matches_ = 0, rejected_ = 0, inattentive_ = 0, notLive_ = 0, crowded_ = 0;
-  bool sawFace_ = false;
+  bool sawFace_ = false, modelsFailed_ = false;
   double strangerAt_ = -1e9, crowdAt_ = -1e9;
   cv::Rect2f runBox_, strangerBox_;
 };

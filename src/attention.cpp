@@ -45,12 +45,16 @@ bool Attention::load(const std::string& modelDir, std::string& err) {
 
 std::string Attention::check(const cv::Mat& bgr, const Face& f, const Appearance& a, bool ir) {
   float facing = a.headPitch > 0 ? a.headYaw : 0.f;
-  if (std::fabs(headPose(f).x - facing) > 0.2f) return "head";
+  float turn = headPose(f).x - facing;
+  if (!std::isfinite(turn)) return "models";
+  if (std::fabs(turn) > 0.2f) return "head";
   lastEyes = eyesOpen(bgr, f);
+  if (!std::isfinite(lastEyes)) return "models";
   if (lastEyes < eyesOpenAt(ir)) return "eyes";
   cv::Point2f g = gaze(bgr, f);
   float dy = g.x - (a.hasGaze ? a.gazeYaw : 0.f), dp = g.y - (a.hasGaze ? a.gazePitch : 0.f);
   lastGaze = {dy, dp};
+  if (!std::isfinite(dy) || !std::isfinite(dp)) return "models";
   return (dp < -kGazeDown || dp > kGazeUp || std::fabs(dy) > kGazeSide) ? "away" : "ok";
 }
 
