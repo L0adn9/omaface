@@ -345,6 +345,7 @@ class Camera {
     if (ir_) {
       cv::Rect last = region();
       cv::Size up = upright();
+      whole_ = last == cv::Rect(0, 0, width_, height_);
       if (last.area() >= 48 * 48 && (last & cv::Rect(0, 0, width_, height_)) == last) meter(last);
       else meter(toSensor(cv::Rect(up.width / 4, up.height / 5, up.width / 2, up.height * 3 / 5)));
     }
@@ -353,9 +354,13 @@ class Camera {
 
   // Keep the exposure metered on the face as it moves; a region that still
   // mostly covers it is left alone.
-  void followFace(const cv::Rect& uprightFace) {
+  // `grey` is the upright frame the face was found in.
+  void followFace(const cv::Rect& uprightFace, const cv::Mat& grey) {
     if (!ir_ || !meterable_) return;
     searching_ = 0;
+    cv::Rect seen = uprightFace & cv::Rect(0, 0, grey.cols, grey.rows);
+    faceLevel_ = seen.empty() ? 0 : cv::mean(grey(seen))[0];
+    if (whole_) return;
     cv::Rect face = toSensor(uprightFace);
     cv::Rect overlap = face & metered_;
     if (overlap.area() < 0.6 * face.area() || metered_.area() > 3 * face.area()) meter(face);
@@ -368,9 +373,30 @@ class Camera {
   // exposure takes about a second to settle), meter somewhere else: the
   // lower middle, then the middle, in turn. Metering the whole frame does
   // not help: a bright window brightens nothing.
+  //
+  // Some cameras do the opposite (a ThinkPad E14 Gen 4, #10): metered on the
+  // face, they expose it to white within a second and it is lost. A face
+  // that was close to white when it went is looked for with the whole frame
+  // metered, and the camera stays metered that way (it keeps the region, so
+  // later scans start there too) until a scan goes without a face for a
+  // while. A brief bright frame alone is no sign: other cameras show one
+  // while the exposure settles, and keep the face.
   void searchFace() {
-    const int kHold = 18;  // lit frames
-    if (!ir_ || !meterable_ || ++searching_ % kHold != 0) return;
+    const int kHold = 18;    // lit frames
+    const int kGone = 4;     // lit frames without the face
+    const double kWhite = 200;  // mean face brightness, out of 255
+    if (!ir_ || !meterable_) return;
+    ++searching_;
+    if (!whole_ && searching_ == kGone && faceLevel_ >= kWhite) {
+      whole_ = true;
+      meter(cv::Rect(0, 0, width_, height_));  // the whole sensor, whatever the rotation
+      return;
+    }
+    if (searching_ % kHold != 0) return;
+    if (whole_) {
+      if (searching_ < 2 * kHold) return;
+      whole_ = false;
+    }
     const int w = upright().width, h = upright().height;
     const cv::Rect places[] = {cv::Rect(w / 4, h * 2 / 5, w / 2, h * 3 / 5), cv::Rect(w / 4, h / 5, w / 2, h * 3 / 5)};
     meter(toSensor(places[(searching_ / kHold - 1) % 2]));
@@ -503,8 +529,10 @@ class Camera {
   }
 
   bool meterable_ = true, meteringOn_ = false;
+  bool whole_ = false;  // metering the whole frame: the face went white metered on it
   cv::Rect metered_;
   int searching_ = 0;  // lit frames in a row without a face
+  double faceLevel_ = 0;  // mean brightness of the last face seen
 
  public:
 
@@ -934,6 +962,16 @@ int serve() {
   writeStatus(key, "scanning", seq);
   sendLine("STATUS scanning");
 
+  // Every check in the loop compares against a limit, and NaN fails every
+  // comparison, so a NaN liveness score would count as live. A model that
+  // gives something other than a number stops the scan instead.
+  auto modelsFailed = [&] {
+    fprintf(stderr, "omaface: a model gave a result that is not a number\n");
+    cam.close();
+    writeStatus(key, "unavailable", seq);
+    return finish("error models");
+  };
+
   auto start = Clock::now();
   // IR: a few matching frames in a row (three when attention is on, about
   // 0.4 s, so one eyelid reading near the line cannot open it). Webcam: a
@@ -975,7 +1013,7 @@ int serve() {
     if (unusable(cam, darkFilter, grey)) continue;
     std::string status = verifier.verify(bgr, secondsSince(start));
     const Observation& seen = verifier.last();
-    if (seen.found) cam.followFace(cv::Rect(faceBox(seen.face)));
+    if (seen.found) cam.followFace(cv::Rect(faceBox(seen.face)), grey);
     else cam.searchFace();
     if (test && seen.scored) {
       char b[160];
@@ -990,6 +1028,7 @@ int serve() {
       writeStatus(key, "idle", seq);
       return finish("unavailable not-enrolled");
     }
+    if (status == "models") return modelsFailed();
     if (status != "match") {
       show(status);
       continue;
@@ -1211,7 +1250,7 @@ int enroll(const std::string& user, const std::string& name, bool ui) {
     bool got = models.detect(bgr, face, &count);
     cv::Rect focus(0, 0, grey.cols, grey.rows);
     if (got) {
-      cam.followFace(cv::Rect(faceBox(face)));
+      cam.followFace(cv::Rect(faceBox(face)), grey);
       const float* p = face.row.ptr<float>();
       float cx = p[0] + p[2] / 2, cy = p[1] + p[3] / 2, s = std::max(p[2], p[3]) * 1.9f;
       focus = cv::Rect(int(cx - s / 2), int(cy - s * 0.42f * 1.25f), int(s), int(s * 0.62f * 1.25f));
@@ -1505,7 +1544,16 @@ int main(int argc, char** argv) {
   signal(SIGPIPE, SIG_IGN);
 
   std::string mode = argc > 1 ? argv[1] : "";
-  if (mode == "serve") return serve();
+  if (mode == "serve") {
+    // OpenCV throws when a model cannot run on its input. Answer, so PAM
+    // gets a result at once, instead of aborting and dumping core.
+    try {
+      return serve();
+    } catch (const cv::Exception& e) {
+      fprintf(stderr, "omaface: %s\n", e.what());
+      return finish("error models");
+    }
+  }
   if (mode == "probe") return probe(argc > 2 && std::string(argv[2]) == "webcam");
   if (mode == "selftest") return selftest();
   if (mode == "list" && argc > 2) return listAppearances(argv[2]);
