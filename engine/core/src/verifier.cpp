@@ -78,6 +78,16 @@ std::string Verifier::detected(const Observation& o, double t) {
 }
 
 std::string Verifier::scored(const Observation& o, double t) {
+  // Every check below compares a reading against a limit, and NaN fails
+  // every comparison: a NaN liveness score would count as live. A model
+  // that gives something other than a number (or a liveness outside 0..1;
+  // -1 is "not measured") stops the scan instead.
+  bool liveBad = o.live != -1 && !(o.live >= 0 && o.live <= 1);
+  if (!std::isfinite(o.score) || o.attentive == "models" || liveBad) {
+    matches_ = 0;
+    modelsFailed_ = true;
+    return "models";
+  }
   cv::Rect2f box = faceBox(o.face);
   if (o.score < rules_.threshold) {
     matches_ = 0;
@@ -110,6 +120,7 @@ std::string Verifier::scored(const Observation& o, double t) {
 }
 
 Verifier::Outcome Verifier::outcome() const {
+  if (modelsFailed_) return {"error models", false, false};
   if (rules_.webcam && notLive_ >= rules_.needed && notLive_ > inattentive_) return {"fail liveness spoof", true, true};
   if (inattentive_ > 0) return {"attention", false, false};
   // Only a face that was seen and rejected counts toward the lockout; nobody

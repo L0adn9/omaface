@@ -489,6 +489,40 @@ void rules() {
     run.v.judge(seen(me, 0.20), 0.0);
     expect(run.v.outcome().sticky, "webcam failure is sticky");
   }
+  {
+    // A model that gives NaN (omaFace #9): NaN fails every comparison, so
+    // NaN liveness passed `live < kLive` and eight such frames matched.
+    VerifyRules r = ir();
+    r.webcam = true;
+    r.needed = 8;
+    Run run(r);
+    for (int i = 0; i < 3; i++) run.v.judge(seen(me, 0.80, "ok", 0.95f), i * 0.1);
+    expectEq(run.v.judge(seen(me, 0.80, "ok", std::nanf("")), 0.3), "models", "NaN liveness stops the scan");
+    Verifier::Outcome o = run.v.outcome();
+    expectEq(o.result, "error models", "NaN liveness ends as a model error");
+    expect(!o.strike, "a model error is no strike");
+    Run run2(r);
+    expectEq(run2.v.judge(seen(me, 0.80, "ok", 1.5f), 0.0), "models", "liveness outside 0..1 stops the scan");
+    Run run3(r);
+    expectEq(run3.v.judge(seen(me, 0.80, "ok", -1), 0.0), "notlive", "liveness not measured is not live");
+  }
+  {
+    Run run(ir());
+    expectEq(run.v.judge(seen(me, 0.80, "models"), 0.0), "models", "an attention model error stops the scan");
+    Observation o = seen(me, 0.80);
+    o.score = std::nan("");
+    Run run2(ir());
+    expectEq(run2.v.judge(o, 0.0), "models", "a NaN score stops the scan");
+  }
+  {
+    // The attention check itself: a NaN head pose is no longer "ok"
+    // (the eye models are never reached, so none are loaded here).
+    Attention attention;
+    Face broken = frontal(250, 150);
+    broken.row.at<float>(0, 8) = std::nanf("");
+    expectEq(attention.check(cv::Mat::zeros(400, 640, CV_8UC3), broken, Appearance{}, true), "models",
+             "a NaN head pose is a model error");
+  }
 }
 
 }  // namespace
