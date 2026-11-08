@@ -251,7 +251,9 @@ void enrollment() {
     FakeSensors fake;
     Enrollment e(fake.make(), true, 70);
     double t = 0;
-    for (int i = 0; i < 8; i++, t += 0.07) expectEq(e.add(frame, true, posed(0, 0.5f), 1, t).substr(0, 4), i < 5 ? "Look" : "Slow", "straight ahead");
+    // Held still, the centre is taken once half a second has passed (the
+    // ninth frame, at 0.56 s).
+    for (int i = 0; i < 12; i++, t += 0.07) expectEq(e.add(frame, true, posed(0, 0.5f), 1, t).substr(0, 4), i < 9 ? "Look" : "Slow", "straight ahead");
     // The head in a circle, all the way round, twice.
     for (int i = 0; i < 96; i++, t += 0.07) {
       double a = i * 2 * CV_PI / 48;
@@ -291,11 +293,55 @@ void enrollment() {
     // counts 1.6 times; 0.1 of pitch is past the 0.12 needed to fill.
     FakeSensors fake;
     Enrollment e(fake.make(), true, 70);
-    for (int i = 0; i < 5; i++) e.add(frame, true, posed(0, 0.5f), 1, i * 0.07);
-    e.add(frame, true, posed(0, 0.6f), 1, 0.5);
+    for (int i = 0; i < 9; i++) e.add(frame, true, posed(0, 0.5f), 1, i * 0.07);
+    e.add(frame, true, posed(0, 0.6f), 1, 0.7);
     expect(e.filledCount() == 1, "a small nod fills a segment");
-    e.add(frame, true, posed(0.1f, 0.5f), 1, 0.6);
+    e.add(frame, true, posed(0.1f, 0.5f), 1, 0.8);
     expect(e.filledCount() == 1, "the same small turn sideways does not");
+  }
+  {
+    // Looking up counts 1.5 times more than down: 0.06 of pitch up fills
+    // the top segment (0.144), the same down does not (0.096).
+    FakeSensors fake;
+    Enrollment e(fake.make(), true, 70);
+    for (int i = 0; i < 9; i++) e.add(frame, true, posed(0, 0.5f), 1, i * 0.07);
+    e.add(frame, true, posed(0, 0.44f), 1, 0.7);
+    expect(e.filledCount() == 1 && e.filled()[0] == 1, "a small tilt up fills the top segment");
+    e.add(frame, true, posed(0, 0.56f), 1, 0.8);
+    expect(e.filledCount() == 1, "the same tilt down does not");
+    expect(Enrollment::segmentOf(Enrollment::turn(headPose(posed(-0.3f)), headPose(posed(0)))) == 6,
+           "segment 6 is the person's right");
+  }
+  {
+    // The centre waits for the head to hold still: a second of moving in
+    // from the side is not it (five frames from the start were 0.26 off).
+    // The last of the movement may still share the window, within 0.04.
+    FakeSensors fake;
+    Enrollment e(fake.make(), true, 70);
+    double t = 0;
+    for (; t < 1.0; t += 0.07) e.add(frame, true, posed(0.3f - 0.3f * float(t), 0.5f), 1, t);
+    expect(!e.hasCenter(), "no centre while the head moves");
+    for (; t < 2.0; t += 0.07) e.add(frame, true, posed(0.05f, 0.5f), 1, t);
+    expect(e.hasCenter() && std::fabs(e.center().x - 0.05f) < 0.01f && std::fabs(e.center().y - 0.5f) < 1e-4f,
+           "the centre is where the head held still");
+  }
+  {
+    // A head that never holds still: after three seconds the median of
+    // everything straight ahead, so enrollment goes on.
+    FakeSensors fake;
+    Enrollment e(fake.make(), true, 70);
+    const float wobble[3] = {-0.05f, 0.f, 0.05f};
+    double t = 0;
+    int i = 0;
+    for (; t < 2.9; t += 0.07) e.add(frame, true, posed(wobble[i++ % 3], 0.5f), 1, t);
+    expect(!e.hasCenter(), "a wobbling head gets no centre at first");
+    for (; t < 3.2; t += 0.07) e.add(frame, true, posed(wobble[i++ % 3], 0.5f), 1, t);
+    expect(e.hasCenter() && std::fabs(e.center().x) < 1e-4f, "after three seconds the median is the centre");
+    for (int k = 0; k < 96; k++, t += 0.07) {
+      double a = k * 2 * CV_PI / 48;
+      e.add(frame, true, posed(0.3f * float(std::sin(a)), 0.5f + 0.3f / 1.6f * float(std::cos(a))), 1, t);
+    }
+    expect(e.complete(), "and the circle still completes");
   }
   {
     // Eyes hidden (glare on glasses): enrollment waits, then goes on after

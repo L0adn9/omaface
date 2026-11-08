@@ -38,6 +38,66 @@ bool Enrollment::eyesOpenNow(const cv::Mat& bgr, const Face& f, double t) {
   return open || t - frontalStart_ > 8;
 }
 
+// Pitch moves less than yaw for the same head turn; even them out. Looking
+// up moves it less again: on a Mac's built-in webcam the head turned up
+// reached 0.10 to 0.12 (pitch at 1.6) where every other direction reached
+// 0.16 or more, and five of the six segments left open were upward ones. Turning up while the eyes stay on a screen below the camera is the
+// awkward direction. Up counts 1.5 times more, which puts that reach at
+// 0.15 to 0.18.
+cv::Point2f Enrollment::turn(cv::Point2f pose, cv::Point2f center) {
+  cv::Point2f d = pose - center;
+  d.y *= d.y < 0 ? 1.6f * 1.5f : 1.6f;
+  return d;
+}
+
+int Enrollment::segmentOf(cv::Point2f d) {
+  double ang = std::atan2(-d.x, -d.y);
+  int seg = int(std::floor((ang + CV_PI) / (2 * CV_PI) * kSegments)) % kSegments;
+  return (seg + kSegments / 2) % kSegments;
+}
+
+// The centre every turn is measured from, and the head pose recorded for
+// the attention check. Five frames were 0.17 s at 30 fps, often taken while
+// the head was already starting its circle; now it is the mean of the last
+// half second of straight-ahead poses once they hold still (within 0.04).
+// Someone who never holds still gets the median of all of them after three
+// seconds, so enrollment always goes on.
+void Enrollment::takeCenter(cv::Point2f pose, double t) {
+  const double kSteadyFor = 0.5, kWaitAtMost = 3.0;
+  const float kSteadyWithin = 0.04f;
+  centerSamples_.push_back(pose);
+  centerTimes_.push_back(t);
+  size_t from = centerTimes_.size();
+  while (from > 0 && centerTimes_[from - 1] > t - kSteadyFor) from--;
+  if (from > 0) {
+    from--;  // the newest sample at least half a second old opens the window
+    cv::Point2f mean(0, 0);
+    for (size_t i = from; i < centerSamples_.size(); i++) mean += centerSamples_[i];
+    mean *= 1.0f / (centerSamples_.size() - from);
+    float spread = 0;
+    for (size_t i = from; i < centerSamples_.size(); i++) {
+      cv::Point2f d = turn(centerSamples_[i], mean);
+      spread = std::max(spread, std::hypot(d.x, d.y));
+    }
+    if (spread <= kSteadyWithin) {
+      center_ = mean;
+      haveCenter_ = true;
+      return;
+    }
+  }
+  if (t - centerTimes_.front() >= kWaitAtMost) {
+    std::vector<float> yaws, pitches;
+    for (auto& p : centerSamples_) {
+      yaws.push_back(p.x);
+      pitches.push_back(p.y);
+    }
+    std::nth_element(yaws.begin(), yaws.begin() + yaws.size() / 2, yaws.end());
+    std::nth_element(pitches.begin(), pitches.begin() + pitches.size() / 2, pitches.end());
+    center_ = {yaws[yaws.size() / 2], pitches[pitches.size() / 2]};
+    haveCenter_ = true;
+  }
+}
+
 std::string Enrollment::add(const cv::Mat& bgr, bool found, const Face& face, int count, double t) {
   if (!found) return "Position your face in front of the camera";
   if (count > 1) return "Only one face, please";
@@ -47,29 +107,19 @@ std::string Enrollment::add(const cv::Mat& bgr, bool found, const Face& face, in
   cv::Point2f pose = headPose(face);
   if (!haveCenter_ && !eyesOpenNow(bgr, face, t)) return "Open your eyes and look at the screen";
   if (!haveCenter_) {
-    centerSamples_.push_back(pose);
-    frontal_.push_back(sensors_.feature(bgr, face));
-    if (centerSamples_.size() >= 5) {
-      for (auto& c : centerSamples_) center_ += c;
-      center_ *= 1.0f / centerSamples_.size();
-      haveCenter_ = true;
-    }
+    if (frontal_.size() < 5) frontal_.push_back(sensors_.feature(bgr, face));
+    takeCenter(pose, t);
     return "Look straight at the screen";
   }
-  cv::Point2f d = pose - center_;
-  // Pitch moves less than yaw for the same head turn; even them out.
-  d.y *= 1.6f;
+  cv::Point2f d = turn(pose, center_);
   float mag = std::hypot(d.x, d.y);
   if (mag < 0.07f) {
     if (frontal_.size() < 8 && eyesOpenNow(bgr, face, t)) frontal_.push_back(sensors_.feature(bgr, face));
     return "Slowly move your head in a circle";
   }
   if (mag > 0.75f) return "Not so far";
-  // 0 = up, clockwise as seen on screen (mirrored, like a selfie).
-  double ang = std::atan2(-d.x, -d.y);
-  int seg = int(std::floor((ang + CV_PI) / (2 * CV_PI) * kSegments)) % kSegments;
-  seg = (seg + kSegments / 2) % kSegments;
-  if (mag > 0.12f && !filled_[seg]) {
+  int seg = segmentOf(d);
+  if (mag > kFillAt && !filled_[seg]) {
     filled_[seg] = 1;
     angled_[seg] = sensors_.feature(bgr, face);
   }
