@@ -222,9 +222,9 @@ void pickSize(int fd, uint32_t fourcc, uint32_t& w, uint32_t& h) {
 // IR cameras deliver greyscale (GREY, or Y16 on some). A few deliver YUYV,
 // like ordinary colour webcams; those only count when the name says IR,
 // because a colour camera can be fooled by a photo. `colour` also accepts a
-// regular webcam (YUYV or MJPG) as a non-IR camera: the rgb_fallback, which
-// adds a head-turn check against photos. `forced` (device= in the config)
-// accepts any capture device.
+// regular webcam (YUYV or MJPG, else NV12) as a non-IR camera: the
+// rgb_fallback, which adds a head-turn check against photos. `forced`
+// (device= in the config) accepts any capture device.
 bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false, bool colour = false) {
   int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return false;
@@ -233,7 +233,7 @@ bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false
   if (xioctl(fd, VIDIOC_QUERYCAP, &cap)) {
     uint32_t caps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS) ? cap.device_caps : cap.capabilities;
     if ((caps & V4L2_CAP_VIDEO_CAPTURE) && (caps & V4L2_CAP_STREAMING)) {
-      bool grey = false, y16 = false, yuyv = false, mjpg = false;
+      bool grey = false, y16 = false, yuyv = false, mjpg = false, nv12 = false;
       v4l2_fmtdesc fmt{};
       fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
       for (fmt.index = 0; xioctl(fd, VIDIOC_ENUM_FMT, &fmt); fmt.index++) {
@@ -241,6 +241,7 @@ bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false
         else if (fmt.pixelformat == V4L2_PIX_FMT_Y16) y16 = true;
         else if (fmt.pixelformat == V4L2_PIX_FMT_YUYV) yuyv = true;
         else if (fmt.pixelformat == V4L2_PIX_FMT_MJPEG) mjpg = true;
+        else if (fmt.pixelformat == V4L2_PIX_FMT_NV12) nv12 = true;
       }
       std::string card = reinterpret_cast<const char*>(cap.card);
       // uvcvideo names nodes "<product>: <stream>"; the stream part is the
@@ -252,7 +253,8 @@ bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false
       out.fourcc = grey ? V4L2_PIX_FMT_GREY
                  : y16 ? V4L2_PIX_FMT_Y16
                  : (yuyv && out.ir) ? V4L2_PIX_FMT_YUYV
-                 : (forced || colour) ? (yuyv ? V4L2_PIX_FMT_YUYV : mjpg ? V4L2_PIX_FMT_MJPEG : 0) : 0;
+                 : (forced || colour) ? (yuyv ? V4L2_PIX_FMT_YUYV : mjpg ? V4L2_PIX_FMT_MJPEG
+                                          : nv12 ? V4L2_PIX_FMT_NV12 : 0) : 0;
       if (out.fourcc) {
         out.path = path;
         out.card = card;
@@ -277,10 +279,19 @@ bool findDevice(const Config& cfg, CameraInfo& out) {
   }
   if (any || !cfg.rgbFallback) return any;
   // No IR camera, and the person chose the regular webcam: the first one
-  // (the built-in camera comes first on laptops).
-  for (int i = 0; i < 64; i++)
-    if (inspectDevice("/dev/video" + std::to_string(i), out, false, true)) return true;
-  return false;
+  // (the built-in camera comes first on laptops). A node that offers only
+  // NV12 comes after every YUYV or MJPEG one, so a camera that worked before
+  // NV12 was accepted is still the one used.
+  CameraInfo nv12;
+  bool haveNv12 = false;
+  for (int i = 0; i < 64; i++) {
+    CameraInfo info;
+    if (!inspectDevice("/dev/video" + std::to_string(i), info, false, true)) continue;
+    if (info.fourcc != V4L2_PIX_FMT_NV12) { out = info; return true; }
+    if (!haveNv12) { nv12 = info; haveNv12 = true; }
+  }
+  if (haveNv12) out = nv12;
+  return haveNv12;
 }
 
 bool findCamera(const Config& cfg, CameraInfo& out) {
@@ -312,7 +323,14 @@ class Camera {
     rotate_ = info.rotate;
     width_ = fmt.fmt.pix.width;
     height_ = fmt.fmt.pix.height;
-    uint32_t bpp = fourcc_ == V4L2_PIX_FMT_GREY ? 1 : 2;
+    // NV12 halves the colour both ways, so it only decodes at an even size.
+    if (fourcc_ == V4L2_PIX_FMT_NV12 && (width_ % 2 || height_ % 2)) {
+      err = "camera gave an odd NV12 size";
+      return false;
+    }
+    // Bytes per pixel on the first plane: the Y plane of NV12 is one byte per
+    // pixel, its rows are the stride.
+    uint32_t bpp = (fourcc_ == V4L2_PIX_FMT_GREY || fourcc_ == V4L2_PIX_FMT_NV12) ? 1 : 2;
     stride_ = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : width_ * bpp;
 
     v4l2_requestbuffers req{};
@@ -414,8 +432,14 @@ class Camera {
     buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     buf.memory = V4L2_MEMORY_MMAP;
     if (!xioctl(fd_, VIDIOC_DQBUF, &buf)) return false;
-    uint32_t bpp = fourcc_ == V4L2_PIX_FMT_GREY ? 1 : 2;
-    bool ok = fourcc_ == V4L2_PIX_FMT_MJPEG ? buf.bytesused > 0 : buf.bytesused >= stride_ * (height_ - 1) + width_ * bpp;
+    // Bytes per pixel on the first plane: the Y plane of NV12 is one byte per
+    // pixel, its rows are the stride.
+    uint32_t bpp = (fourcc_ == V4L2_PIX_FMT_GREY || fourcc_ == V4L2_PIX_FMT_NV12) ? 1 : 2;
+    bool ok = fourcc_ == V4L2_PIX_FMT_MJPEG ? buf.bytesused > 0
+            : fourcc_ == V4L2_PIX_FMT_NV12 ? buf.bytesused >= stride_ * (height_ * 3 / 2 - 1) + width_
+            : buf.bytesused >= stride_ * (height_ - 1) + width_ * bpp;
+    // Never read past the mapped buffer, whatever the driver says it filled.
+    ok = ok && buf.index < buffers_.size() && buf.bytesused <= buffers_[buf.index].second;
     if (ok) {
       void* data = buffers_[buf.index].first;
       if (!ir_ && fourcc_ == V4L2_PIX_FMT_MJPEG) {
@@ -427,7 +451,13 @@ class Camera {
         }
       } else if (!ir_) {
         cv::Mat bgr;
-        cv::cvtColor(cv::Mat(height_, width_, CV_8UC2, data, stride_), bgr, cv::COLOR_YUV2BGR_YUYV);
+        if (fourcc_ == V4L2_PIX_FMT_NV12) {
+          // A Y plane, then interleaved U and V: height * 3 / 2 rows of stride.
+          cv::cvtColor(cv::Mat(height_ * 3 / 2, width_, CV_8UC1, data, stride_),
+                       bgr, cv::COLOR_YUV2BGR_NV12);
+        } else {
+          cv::cvtColor(cv::Mat(height_, width_, CV_8UC2, data, stride_), bgr, cv::COLOR_YUV2BGR_YUYV);
+        }
         cv::cvtColor(bgr, out, cv::COLOR_BGR2GRAY);
         if (colour) *colour = bgr;
       } else if (fourcc_ == V4L2_PIX_FMT_GREY) {
