@@ -43,8 +43,8 @@ choose **Set up omaFace**.
 
 ## What you need
 
-* **Omarchy 4** or newer (the Quickshell lock screen). Both the 4.0 and 4.5
-  shell plugin APIs are supported.
+* **Omarchy 4** or newer (the Quickshell lock screen). The 4.0 and 4.5
+  shell plugin APIs are supported, and so is the quattro dev branch after 4.5.
 * **A camera.** omaFace looks for an infrared (Windows Hello) camera first and
   uses it when there is one. A laptop without one uses its regular webcam, for
   everything, with liveness and attention checks on every scan (see
@@ -149,6 +149,23 @@ a few random head turns to every scan (a recording cannot follow a sequence it
 does not know); it is off by default because it is slower than typing. The
 switch **Webcam fallback** turns webcam mode off; an IR camera, when there is
 one, is always used instead.
+
+### Webcams that only work through libcamera
+
+Some cameras, like the color webcam on the Snapdragon Lenovo Yoga Slim 7x,
+only show up through libcamera's V4L2 adapter (`libcamerify`). omaFace can
+read their XR24 pictures and treats them as a regular webcam, with the same
+checks. To see if yours is found, from the omaface folder:
+
+```sh
+make -C engine
+libcamerify ./engine/omaface-engine probe webcam
+```
+
+It should say `XR24` and `webcam`. **This does not work in the installed
+service yet**: the scanner would also have to run through `libcamerify` and be
+allowed to reach the camera's media devices, which omaFace does not set up.
+Their infrared sensor is not supported.
 
 ## How it works
 
