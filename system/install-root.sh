@@ -43,7 +43,8 @@ rm -f "$PREFIX/share/omaface/sddm-upstream.sha256"
 echo "  OpenCV rebuild hook"
 rm -rf "$SRC/engine"
 install -d -m0755 "$SRC/engine" /etc/pacman.d/hooks
-install -m0644 "$REPO/engine/omaface-engine.cpp" "$REPO/engine/omaface-pam.c" "$REPO/engine/Makefile" "$SRC/engine/"
+install -m0644 "$REPO/engine/omaface-engine.cpp" "$REPO/engine/omaface-pam.c" "$REPO/engine/Makefile" \
+  "$REPO/engine/libcamera-source.cpp" "$REPO/engine/libcamera-source.h" "$SRC/engine/"
 install -d -m0755 "$SRC/engine/core/include/omaface" "$SRC/engine/core/src"
 install -m0644 "$REPO/engine/core/include/omaface/core.hpp" "$SRC/engine/core/include/omaface/"
 install -m0644 "$REPO"/engine/core/src/*.cpp "$SRC/engine/core/src/"
