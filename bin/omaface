@@ -118,7 +118,10 @@ is_on() { [[ $(conf_get "$1" off) =~ ^(on|yes|true|1)$ ]]; }
 json_bool() { if "$@"; then echo true; else echo false; fi; }
 
 # The installer set the login screen up only where SDDM is the login manager.
-login_supported() { [[ -f $SDDM_THEME/Main.qml ]] && grep -q omaface-pam /etc/pam.d/sddm 2>/dev/null; }
+# Omarchy 4.6 moves to greetd: the SDDM setup then stays behind, unused.
+sddm_in_use() { [[ $(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null) == */sddm.service ]]; }
+sddm_set_up() { [[ -f $SDDM_THEME/Main.qml ]] && grep -q omaface-pam /etc/pam.d/sddm 2>/dev/null; }
+login_supported() { sddm_in_use && sddm_set_up; }
 
 socket_active() { systemctl is-active --quiet omaface.socket 2>/dev/null; }
 
@@ -613,6 +616,8 @@ cmd_doctor() {
   grep -q omaface-pam /etc/pam.d/sudo 2>/dev/null && ok "PAM: sudo" || bad "PAM: sudo line missing: omaface setup"
   grep -q omaface-pam /etc/pam.d/polkit-1 2>/dev/null && ok "PAM: polkit" || bad "PAM: polkit line missing: omaface setup"
   if login_supported; then ok "PAM: login (sddm)"
+  elif ! sddm_in_use; then
+    if sddm_set_up; then warn "login screen: SDDM is no longer the login manager (Omarchy 4.6 uses greetd); omaFace does not support that login screen yet"; fi
   elif is_on login && [[ -f $SDDM_THEME/Main.qml ]]; then bad "PAM: sddm line missing"; fi
   [[ -f /etc/pam.d/omaface-lock ]] && ok "PAM: lock screen" || bad "PAM: /etc/pam.d/omaface-lock missing: omaface setup"
   if declare -F pam_anchor >/dev/null; then
