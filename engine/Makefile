@@ -10,15 +10,23 @@ LDHARDEN = -pie -Wl,-z,relro,-z,now -Wl,--as-needed
 OPENCV_PC := $(shell pkg-config --exists opencv5 && echo opencv5 || echo opencv4)
 OPENCV_CFLAGS := $(shell pkg-config --cflags $(OPENCV_PC))
 OPENCV_LIBS = -lopencv_objdetect -lopencv_dnn -lopencv_imgcodecs -lopencv_imgproc -lopencv_core -lsystemd
+# Cameras only libcamera can read, when libcamera is installed (see
+# libcamera-source.h); without it the engine is built as before.
+LIBCAMERA := $(shell pkg-config --exists libcamera && echo yes)
+ifeq ($(LIBCAMERA),yes)
+LIBCAMERA_CFLAGS := -DOMAFACE_LIBCAMERA $(shell pkg-config --cflags libcamera)
+LIBCAMERA_LIBS := $(shell pkg-config --libs libcamera)
+endif
 
 all: omaface-engine omaface-pam
 
 # The recognition engine shared with Nod (macOS), vendored with git subtree.
 CORE_SOURCES = $(wildcard core/src/*.cpp)
 
-omaface-engine: omaface-engine.cpp $(CORE_SOURCES) core/include/omaface/core.hpp
+omaface-engine: omaface-engine.cpp libcamera-source.cpp libcamera-source.h $(CORE_SOURCES) core/include/omaface/core.hpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(HARDEN) -std=c++17 -DOMAFACE_MODEL_DIR='"$(PREFIX)/share/omaface/models"' \
-		-Icore/include $(OPENCV_CFLAGS) -o $@ omaface-engine.cpp $(CORE_SOURCES) $(LDFLAGS) $(LDHARDEN) $(OPENCV_LIBS)
+		-Icore/include $(OPENCV_CFLAGS) $(LIBCAMERA_CFLAGS) -o $@ omaface-engine.cpp libcamera-source.cpp $(CORE_SOURCES) \
+		$(LDFLAGS) $(LDHARDEN) $(OPENCV_LIBS) $(LIBCAMERA_LIBS)
 
 omaface-pam: omaface-pam.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(HARDEN) -std=c11 -o $@ $< $(LDFLAGS) $(LDHARDEN)

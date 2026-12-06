@@ -18,6 +18,8 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/objdetect/face.hpp>
 
+#include "libcamera-source.h"
+
 #include "omaface/core.hpp"
 
 #include <linux/uvcvideo.h>
@@ -45,6 +47,7 @@
 #include <ctime>
 #include <dirent.h>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -170,6 +173,8 @@ struct CameraInfo {
   int score = 0;  // higher = more certainly the IR camera
   bool ir = true; // false: a regular colour webcam (see rgb_fallback)
   int rotate = 0; // from the config: frames are turned upright by this much
+  bool libcamera = false;  // read through libcamera: `path` is libcamera:<id>
+  std::string format;      // libcamera: what it can deliver (for `omaface cameras`)
 };
 
 bool xioctl(int fd, unsigned long req, void* arg) {
@@ -271,7 +276,35 @@ bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false
   return ok;
 }
 
+// A camera only libcamera can read (see libcamera-source.h). `wanted`: ""
+// for the automatic choice, front, back, external, ir, or a camera id.
+bool findLibcamera(bool colour, const std::string& wanted, CameraInfo& out) {
+  LibcameraInfo lc;
+  std::string id;
+  if (wanted == "front" || wanted == "back" || wanted == "external" || wanted == "ir") {
+    for (const LibcameraInfo& c : libcameraCameras())
+      if (c.usable && (wanted == "ir" ? c.ir : c.where == wanted && (colour || c.ir))) { id = c.id; break; }
+    if (id.empty()) return false;
+  } else {
+    id = wanted;
+  }
+  if (!libcameraPick(colour, id, lc)) return false;
+  out = CameraInfo{};
+  out.libcamera = true;
+  out.path = "libcamera:" + lc.id;
+  out.card = lc.name + (lc.where != "unknown" ? " (" + lc.where + ")" : "");
+  out.format = lc.formats;
+  out.ir = lc.ir;
+  out.score = lc.ir ? 4 : 0;
+  out.width = 640;
+  out.height = 480;
+  return true;
+}
+
 bool findDevice(const Config& cfg, CameraInfo& out) {
+  // device=libcamera (its own choice) or libcamera:<front|back|external|ir|id>.
+  if (cfg.device == "libcamera") return findLibcamera(true, "", out);
+  if (cfg.device.rfind("libcamera:", 0) == 0) return findLibcamera(true, cfg.device.substr(10), out);
   if (cfg.device != "auto") return inspectDevice(cfg.device, out, true);
   bool any = false;
   for (int i = 0; i < 64; i++) {
@@ -280,7 +313,11 @@ bool findDevice(const Config& cfg, CameraInfo& out) {
     if (!any || info.score > out.score) out = info;
     any = true;
   }
-  if (any || !cfg.rgbFallback) return any;
+  if (any) return true;
+  // No IR camera that V4L2 can read. The regular webcam comes next; only when
+  // there is none either, a camera that only libcamera can read (an infrared
+  // one before a colour one, and colour only with rgb_fallback).
+  if (!cfg.rgbFallback) return findLibcamera(false, "", out);
   // Preserve the preference for YUYV/MJPEG, then NV12. Use XR24 as a
   // last resort for colour cameras exposed by libcamera's V4L2 adapter.
   CameraInfo fallback;
@@ -295,7 +332,7 @@ bool findDevice(const Config& cfg, CameraInfo& out) {
         (fallback.fourcc == V4L2_PIX_FMT_XBGR32 && info.fourcc == V4L2_PIX_FMT_NV12))
       fallback = info;
   }
-  if (fallback.path.empty()) return false;
+  if (fallback.path.empty()) return findLibcamera(true, "", out);
   out = fallback;
   return true;
 }
@@ -311,6 +348,20 @@ class Camera {
   ~Camera() { close(); }
 
   bool open(const CameraInfo& info, std::string& err) {
+    if (info.libcamera) {
+      // No V4L2 controls to meter with: libcamera's own auto-exposure runs.
+      lc_ = std::make_unique<LibcameraSource>();
+      if (!lc_->open(info.path.substr(10), info.ir, err)) {
+        lc_.reset();
+        return false;
+      }
+      ir_ = info.ir;
+      rotate_ = info.rotate;
+      width_ = uint32_t(lc_->width());
+      height_ = uint32_t(lc_->height());
+      meterable_ = false;
+      return true;
+    }
     fd_ = ::open(info.path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) { err = std::string("cannot open camera: ") + strerror(errno); return false; }
 
@@ -435,6 +486,15 @@ class Camera {
   // when asked for, is the BGR frame the face models take (an IR frame is
   // simply repeated in all three channels).
   bool grab(cv::Mat& out, int timeoutMs, cv::Mat* colour = nullptr) {
+    if (lc_) {
+      if (!lc_->grab(out, ir_ ? nullptr : colour, timeoutMs)) return false;
+      if (rotate_) {
+        turnUpright(out);
+        if (colour && !ir_) turnUpright(*colour);
+      }
+      if (ir_ && colour) cv::cvtColor(out, *colour, cv::COLOR_GRAY2BGR);
+      return true;
+    }
     pollfd p{fd_, POLLIN, 0};
     int r;
     do r = poll(&p, 1, timeoutMs); while (r < 0 && errno == EINTR);
@@ -577,6 +637,7 @@ class Camera {
  public:
 
   void close() {
+    lc_.reset();
     if (fd_ < 0) return;
     if (streaming_) {
       v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -591,6 +652,7 @@ class Camera {
 
  private:
   int fd_ = -1;
+  std::unique_ptr<LibcameraSource> lc_;
   bool streaming_ = false;
   uint32_t fourcc_ = V4L2_PIX_FMT_GREY;
   bool ir_ = true;
