@@ -671,9 +671,9 @@ FILES_45 = [
     ("polkit/PolkitModel.js", "PolkitModel.js", []),
 ]
 
-# The quattro dev branch after 4.5 (omacom/omarchy#19970) settles each
-# password attempt once, so the success branch is a block.
-LOCK_SERVICE_DEV = _replace(
+# Omarchy 4.6 (omacom/omarchy#19970) settles each password attempt once, so
+# the success branch is a block.
+LOCK_SERVICE_46 = _replace(
     LOCK_SERVICE_45,
     (
         "      if (result === PamResult.Success) root.finishUnlock()\n      else root.handlePasswordFailure()\n",
@@ -690,14 +690,14 @@ LOCK_SERVICE_DEV = _replace(
     ),
 )
 
-# On the quattro dev branch (omacom/omarchy#19884, #20099, #20141) the polkit
+# On Omarchy 4.6 (omacom/omarchy#19884, #20099, #20141) the polkit
 # dialog has no closing delay: dismissPolkit() hides it at once on success or
 # cancel, and the card also asks for encrypted drives. omaFace keeps the card
 # up for the check mark only when the face is what got you in.
 _JUSTIFICATION_40 = "    Rectangle {\n      width: Math.min(justificationText.implicitWidth"
-_JUSTIFICATION_DEV = "    Rectangle {\n      // Waits for the agent with the mark when its line names it,"
+_JUSTIFICATION_46 = "    Rectangle {\n      // Waits for the agent with the mark when its line names it,"
 
-POLKIT_DEV = _replace(
+POLKIT_46 = _replace(
     POLKIT,
     (
         "  function beginFlow() {\n    closeTimer.stop()\n    closing = false\n",
@@ -763,9 +763,9 @@ POLKIT_DEV = _replace(
     (
         _JUSTIFICATION_40,
         (
-            _JUSTIFICATION_DEV,
+            _JUSTIFICATION_46,
             next(new for old, new in POLKIT if old == _JUSTIFICATION_40).replace(
-                _JUSTIFICATION_40, _JUSTIFICATION_DEV
+                _JUSTIFICATION_40, _JUSTIFICATION_46
             ),
         ),
     ),
@@ -776,13 +776,13 @@ POLKIT_DEV = _replace(
     ),
 ]
 
-FILES_DEV = [
-    ("lock/Service.qml", "Service.qml", LOCK_SERVICE_DEV),
+FILES_46 = [
+    ("lock/Service.qml", "Service.qml", LOCK_SERVICE_46),
     ("lock/LockView.qml", "LockView.qml", LOCK_VIEW),
     ("lock/FingerprintModel.js", "FingerprintModel.js", []),
-    ("polkit/PolkitAgent.qml", "Polkit.qml", POLKIT_DEV),
+    ("polkit/PolkitAgent.qml", "Polkit.qml", POLKIT_46),
     ("polkit/PolkitModel.js", "PolkitModel.js", []),
 ]
 
 # build-plugin.py tries each set and uses the first whose anchors all match.
-FILE_SETS = [("dev", FILES_DEV), ("4.5", FILES_45), ("4.0", FILES_40)]
+FILE_SETS = [("4.6", FILES_46), ("4.5", FILES_45), ("4.0", FILES_40)]
