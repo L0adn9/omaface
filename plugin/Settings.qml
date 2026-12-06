@@ -508,6 +508,22 @@ Item {
               onToggled: root.run(["set", "head_turns", checked ? "off" : "on"],
                 "Head turns " + (checked ? "off" : "on"))
             }
+
+            SettingRow {
+              width: parent.width
+              title: "Password reminder"
+              detail: root.status.passwordEvery > 0
+                ? "Asks for your password once every " + root.status.passwordEvery + " days, so you don't forget it"
+                : "Asks for your password now and then, so you don't forget it"
+              checked: root.status.passwordEvery > 0
+              busy: actionProc.running
+              interactive: root.status.installed === true && !actionProc.running
+              foreground: root.foreground
+              accent: root.accent
+              fontFamily: root.fontFamily
+              onToggled: root.run(["set", "password_every", checked ? "0" : "7"],
+                "Password reminder " + (checked ? "off" : "on"))
+            }
           }
 
           PanelSeparator { foreground: root.foreground }

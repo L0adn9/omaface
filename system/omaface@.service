@@ -25,7 +25,8 @@ PrivateNetwork=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/run/omaface
+# The password reminder's last-password times (the leading - : optional).
+ReadWritePaths=/run/omaface -/var/lib/omaface/password
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

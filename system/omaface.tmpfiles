@@ -1,3 +1,5 @@
 # omaFace runtime state: live scan status for the shell, lockout counters.
 d /run/omaface 0755 root root -
+# When each person last typed their password (the password reminder).
+d /var/lib/omaface/password 0755 root root -
 f /run/omaface/status 0644 root root - {"state":"idle"}

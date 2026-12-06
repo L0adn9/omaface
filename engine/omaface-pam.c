@@ -228,6 +228,7 @@ int main(void) {
         else if (!strcmp(result, "attention")) say("eyes closed or not on the screen", 1);
         else if (!strcmp(result, "timeout")) say("no face found", 1);
         else if (!strcmp(result, "locked-out")) say("too many attempts, use your password", 1);
+        else if (!strcmp(result, "unavailable password-due")) say("it's been a few days, use your password this time", 1);
         else if (!strcmp(result, "timeout choose")) say("no choice made, using your password", 1);
         else if (!strcmp(result, "busy")) say("camera busy", 1);
         else if (!strncmp(result, "unavailable camera", 18)) say("camera unavailable", 1);

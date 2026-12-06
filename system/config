@@ -46,3 +46,8 @@ device=auto
 # how far it is turned clockwise, 0, 90, 180 or 270. If 90 finds no face,
 # try 270.
 rotate=0
+
+# Every this many days omaFace steps aside once and asks for the password, so
+# it is not forgotten. Typing it at the lock screen starts the count again.
+# 0 turns the reminder off.
+password_every=7

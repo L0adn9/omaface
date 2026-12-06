@@ -47,7 +47,8 @@ Usage: omaface <command>
   enable  <place...|all>     use omaFace for: lock login sudo polkit
   disable <place...|all>     stop using omaFace there (password only)
   set <key> <value>          attention on|off, confirm on|off, head_turns on|off, threshold, match_frames,
-                             timeout_{sudo,polkit,lock,login,choose}, rotate 0|90|180|270
+                             timeout_{sudo,polkit,lock,login,choose}, rotate 0|90|180|270,
+                             password_every <days> (0: never)
   settings                   open the omaFace settings window
   doctor                     check every part of the installation
   sync                       rebuild the shell plugin after an Omarchy update
@@ -103,6 +104,15 @@ conf_rotate() {
   local r
   r=$(conf_get rotate 0)
   [[ $r =~ ^(90|180|270)$ ]] && echo "$r" || echo 0
+}
+
+# Days between password reminders as the engine reads it (0: never).
+conf_password_every() {
+  local d
+  d=$(conf_get password_every 7)
+  [[ $d =~ ^[0-9]+$ ]] || d=7
+  (( d > 90 )) && d=90
+  echo "$((10#$d))"
 }
 
 conf_set() {
@@ -163,7 +173,7 @@ cmd_status() {
   if (( json )); then
     local places="" p
     for p in "${PLACES[@]}"; do places+="${places:+,}\"$p\":$(json_bool is_on "$p")"; done
-    printf '{"installed":%s,"service":%s,"user":"%s","appearances":%s,"maxAppearances":%d,"places":{%s},"attention":%s,"confirm":%s,"cameraKind":"%s","rgbFallback":%s,"headTurns":%s,"loginSupported":%s,"autologin":%s,"lockedOut":%s,"camera":"%s","rotate":%d}\n' \
+    printf '{"installed":%s,"service":%s,"user":"%s","appearances":%s,"maxAppearances":%d,"places":{%s},"attention":%s,"confirm":%s,"cameraKind":"%s","rgbFallback":%s,"headTurns":%s,"loginSupported":%s,"autologin":%s,"lockedOut":%s,"camera":"%s","rotate":%d,"passwordEvery":%d}\n' \
       "$installed" "$(json_bool socket_active)" "$user" "$(appearances_json "$user")" "$MAX_APPEARANCES" "$places" \
       "$([[ $(conf_get attention on) == off ]] && echo false || echo true)" \
       "$([[ $(conf_get confirm on) == off ]] && echo false || echo true)" "$(camera_kind)" \
@@ -171,7 +181,7 @@ cmd_status() {
       "$([[ $(conf_get head_turns off) == on ]] && echo true || echo false)" \
       "$(json_bool login_supported)" "$([[ -n $(sddm_autologin_user) ]] && echo true || echo false)" \
       "$(json_bool locked_out "$user")" "$("$LIB/omaface-engine" probe 2>/dev/null | cut -f1,2 | tr '\t' ' ' | tr -d '"\\')" \
-      "$(conf_rotate)"
+      "$(conf_rotate)" "$(conf_password_every)"
     return
   fi
 
@@ -192,6 +202,9 @@ cmd_status() {
   if login_supported && [[ -n $(sddm_autologin_user) ]]; then echo "  (SDDM signs you in automatically, so the login screen does not show)"; fi
   printf '  %-12s %s\n' ask-first "$([[ $(conf_get confirm on) == off ]] && echo "off (sudo and system prompts scan right away)" || echo "on (sudo and system prompts wait for Enter or a click)")"
   printf '  %-12s %s\n' attention "$([[ $(conf_get attention on) == off ]] && echo "off (any open or closed eyes)" || echo "on (eyes open, on the screen)")"
+  local every
+  every=$(conf_password_every)
+  printf '  %-12s %s\n' password "$( (( every == 0 )) && echo "never asked for" || echo "asked for once every $every days, so you don't forget it")"
   if locked_out "$user"; then echo "  paused after too many failed scans (use your password once to resume)"; fi
   return 0
 }
@@ -330,6 +343,7 @@ cmd_set() {
     attention | confirm | rgb_fallback | head_turns) [[ $value == on || $value == off ]] || die "$key must be on or off" ;;
     threshold_rgb) [[ $value =~ ^0\.[3-9][0-9]*$ ]] || die "threshold_rgb must be between 0.30 and 0.99" ;;
     timeout_choose) [[ $value =~ ^([5-9]|[1-9][0-9]|1[01][0-9]|120)$ ]] || die "timeout_choose must be 5-120 seconds" ;;
+    password_every) [[ $value =~ ^([0-9]|[1-8][0-9]|90)$ ]] || die "password_every must be 0-90 days (0: never)" ;;
     rotate) [[ $value =~ ^(0|90|180|270)$ ]] || die "rotate must be 0, 90, 180 or 270 (how far the camera is turned clockwise)" ;;
     device) [[ $value == auto || $value =~ ^/dev/(video[0-9]+|v4l/by-(id|path)/[A-Za-z0-9._:-]+)$ ]] || die "device must be auto or a /dev/video path" ;;
     *) die "unknown setting '$key'" ;;

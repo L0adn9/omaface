@@ -115,6 +115,16 @@ the screen when you enrolled. Your head's angle is checked too.
 * Some glasses throw glare over the eyes. If omaFace recognizes you
   (`omaface test` says so) but never unlocks, turn attention off in Settings.
 
+### Password reminder
+
+Using your face every day makes it easy to forget the password, and you still
+need it (after a restart, when the camera can't see you). So once every 7 days
+omaFace steps aside and the lock screen asks for the password instead. Typing
+it there starts the count again. `sudo` and system prompts also go to the
+password while it is due. Change the number of days with
+`omaface set password_every 3`, or turn it off with
+`omaface set password_every 0` (also a switch in Settings).
+
 ## Laptops without an IR camera
 
 When no IR camera is found, omaFace uses the regular webcam, for everything:
@@ -239,6 +249,7 @@ omaface set attention on|off
 omaface set confirm on|off  ask first for sudo and system prompts
 omaface set rgb_fallback on|off
 omaface set rotate 90       a camera turned on its side (0, 90, 180 or 270)
+omaface set password_every 7  ask for the password once every 7 days (0: never)
 omaface cameras             cameras on this machine and which one is used
 omaface emitter             check that the IR light comes on
 omaface doctor              check every part

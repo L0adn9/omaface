@@ -129,8 +129,9 @@ LOCK_SERVICE = [
       faceIdleTimer.restart()
     } else {
       // "attention": your face, but eyes closed or not on the camera; the
-      // view says so until the next scan.
-      faceState = outcome === "unavailable" || outcome === "attention" ? outcome : "idle"
+      // view says so until the next scan. "password": the password reminder
+      // is due, so this time it is the password.
+      faceState = outcome === "unavailable" || outcome === "attention" || outcome === "password" ? outcome : "idle"
     }
   }
 
@@ -431,10 +432,12 @@ LOCK_VIEW = [
       anchors.horizontalCenter: faceTile.horizontalCenter
       anchors.bottom: faceTile.top
       anchors.bottomMargin: Math.round(root.fieldHeight * 0.25)
-      visible: faceTile.visible && (root.faceLive !== "" || root.faceState === "scanning" || root.faceState === "attention")
+      visible: faceTile.visible && (root.faceLive !== "" || root.faceState === "scanning" || root.faceState === "attention"
+        || root.faceState === "password")
       text: root.faceLive === "turn-left" ? "\u2190  Turn your head left"
         : root.faceLive === "turn-right" ? "Turn your head right  \u2192"
         : root.faceLive === "turn-back" ? "Face the camera again"
+        : root.faceState === "password" ? "Type your password this time, so you don't forget it"
         : root.faceState === "attention" ? "Open your eyes and look at the screen" : "Look at the screen"
       color: Commons.Color.lock.text
       opacity: root.faceLive !== "" ? 1 : 0.7

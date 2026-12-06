@@ -105,6 +105,7 @@ struct Config {
   bool headTurns = false;       // webcam: also ask for random head turns (strictest)
   double thresholdRgb = 0.60;  // webcam genuine scores measured 0.78-0.88
   int rotate = 0;               // degrees the camera is turned clockwise (a monitor on its side)
+  int passwordEvery = 7;        // days: then the password once, so it is not forgotten (0: never)
 };
 
 bool parseBool(const std::string& v, bool fallback) {
@@ -147,6 +148,7 @@ Config loadConfig() {
       else if (k == "timeout_lock") c.timeoutLock = std::clamp(std::stod(v), 1.0, 15.0);
       else if (k == "timeout_login") c.timeoutLogin = std::clamp(std::stod(v), 1.0, 15.0);
       else if (k == "min_face_width") c.minFaceWidth = std::clamp(std::stoi(v), 30, 300);
+      else if (k == "password_every") c.passwordEvery = std::clamp(std::stoi(v), 0, 90);
       else if (k == "rotate") {
         int r = std::stoi(v);
         if (r == 0 || r == 90 || r == 180 || r == 270) c.rotate = r;
@@ -735,6 +737,39 @@ void writeFailures(uid_t uid, const Failures& f) {
   out << f.count << " " << f.last << " " << (f.sticky ? 1 : 0) << "\n";
 }
 
+// The password reminder. Every password_every days omaFace steps aside until
+// the password is typed once, so it is not forgotten. The lock screen says
+// when its password unlocked it (RESET); that time is kept across restarts.
+// No time yet (a new install, an update): the count starts now.
+std::string passwordPath(uid_t uid) { return std::string(kDataDir) + "/password/" + std::to_string(uid); }
+
+void notePassword(uid_t uid) {
+  std::string dir = std::string(kDataDir) + "/password", path = passwordPath(uid), tmp = path + ".tmp";
+  mkdir(kDataDir, 0755);
+  mkdir(dir.c_str(), 0755);
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    out << (long long)time(nullptr) << "\n";
+    if (!out) return;
+  }
+  chmod(tmp.c_str(), 0644);
+  if (rename(tmp.c_str(), path.c_str()) != 0) unlink(tmp.c_str());
+}
+
+bool passwordDue(uid_t uid, int days) {
+  if (days <= 0) return false;
+  long long last = 0;
+  std::ifstream in(passwordPath(uid));
+  time_t now = time(nullptr);
+  // None yet, or a clock that went far back: start counting now. Where the
+  // time cannot be stored (an older service unit), the reminder stays off.
+  if (!(in >> last) || last <= 0 || last > (long long)now + 86400) {
+    notePassword(uid);
+    return false;
+  }
+  return (long long)now - last >= (long long)days * 86400;
+}
+
 // Live state for the lock screen and polkit dialog animation. World-readable,
 // holds no biometric data: just what the scanner is doing right now.
 void writeStatus(const std::string& service, const std::string& state, long seq) {
@@ -868,13 +903,15 @@ std::string awaitChoice(const std::string& key, uid_t uid, long seq, double time
 }
 
 // RESET, from the lock screen after the password unlocked it: the person is
-// back, so earlier rejected scans no longer count.
+// back, so earlier rejected scans no longer count, and the password reminder
+// starts over.
 int resetStrikes() {
   ucred cred{};
   socklen_t len = sizeof cred;
   if (getsockopt(STDIN_FILENO, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return finish("error no-peer");
   if (!hasActiveLocalSession(cred.uid)) return finish("denied no-local-session");
   writeFailures(cred.uid, Failures{});
+  notePassword(cred.uid);
   return finish("ok");
 }
 
@@ -957,6 +994,12 @@ int serve() {
 
   Failures fails = readFailures(uid);
   if (!test && fails.count >= lockoutAt) return finish("locked-out");
+  // The password reminder is due: the lock screen says so, sudo and system
+  // prompts go straight to the password.
+  if (!test && passwordDue(uid, cfg.passwordEvery)) {
+    writeStatus(key, key == "lock" ? "password" : "idle", 0);
+    return finish("unavailable password-due");
+  }
 
   long seq = (long)time(nullptr) * 1000 + getpid() % 1000;
   unlink(choicePath(uid).c_str());  // a choice only counts for the prompt it was made in
