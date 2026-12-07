@@ -50,6 +50,14 @@ LOCK_SERVICE = [
   property double faceEndedAt: 0
   readonly property int faceMaxFailures: 5
   readonly property bool faceAvailable: faceConfigured && faceFailures < faceMaxFailures
+  // After the engine reports the camera unusable (lid shut, camera gone),
+  // keys and the pointer don't start another scan for this long.
+  readonly property int faceUnavailableHoldMs: 30000
+  // When the engine last wrote "unavailable" for the lock (ms, 0 if not),
+  // from the status file watcher: the read after a PAM result can still see
+  // the previous scan's status, so faceState alone is not reliable for this.
+  property double faceUnavailableAt: 0
+  property bool faceLidWasClosed: false
   property string faceLive: ""
 """,
     ),
@@ -88,6 +96,11 @@ LOCK_SERVICE = [
     var now = Date.now()
     if (now - faceLockedAt < 1500) return
     if (now - faceEndedAt < 1200) return
+    // Unavailable is not a failed face: with the lid shut on an external
+    // monitor, every key typed into the password would otherwise start a
+    // scan that ends at once and flashes the mark. Opening the lid or a
+    // wake still scans right away (faceLidWatch, faceResumeWatch).
+    if (faceUnavailableAt > 0 && now - faceUnavailableAt < faceUnavailableHoldMs) return
     startFace()
   }
 
@@ -211,6 +224,32 @@ LOCK_SERVICE = [
     }
   }
 
+  // Opening the lid of a machine that stayed awake on a dock is no resume,
+  // so while a scan is held as unavailable, watch the lid and scan when it
+  // goes from closed to open. procfs files report size 0, which FileView
+  // reads as empty, so the state is read with cat.
+  Process {
+    id: faceLidProc
+    command: ["sh", "-c", "cat /proc/acpi/button/lid/*/state 2>/dev/null"]
+    stdout: StdioCollector { id: faceLidStdout; waitForEnd: true }
+    onExited: {
+      var text = String(faceLidStdout.text || "")
+      var closed = text.indexOf("closed") !== -1
+      if (root.faceLidWasClosed && !closed && text.indexOf("open") !== -1) root.startFace()
+      root.faceLidWasClosed = closed
+    }
+  }
+
+  Timer {
+    id: faceLidWatch
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.lockRequested && root.faceUnavailableAt > 0
+    onRunningChanged: if (!running) root.faceLidWasClosed = false
+    onTriggered: if (!faceLidProc.running) faceLidProc.running = true
+  }
+
   FileView {
     id: faceStatusFile
     path: "/run/omaface/status"
@@ -230,6 +269,8 @@ LOCK_SERVICE = [
         var status = JSON.parse(String(text() || "{}"))
         var state = String(status.state || "")
         root.faceLive = status.service === "lock" && state.indexOf("turn-") === 0 ? state : ""
+        if (status.service === "lock")
+          root.faceUnavailableAt = state === "unavailable" ? Number(status.at || 0) * 1000 : 0
       } catch (e) {
         root.faceLive = ""
       }
