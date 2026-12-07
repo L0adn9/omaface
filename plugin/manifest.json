@@ -6,11 +6,20 @@
   "author": "L0adn9",
   "description": "Face unlock with the IR camera for the lock screen, login screen, sudo and system prompts, with an eyes-open, looking-at-the-camera check. Omarchy's lock screen and polkit dialog with a omaFace flow beside the password.",
   "kinds": [
-    "service"
+    "service",
+    "bar-widget"
   ],
   "keepLoaded": true,
   "entryPoints": {
-    "service": "Service.qml"
+    "service": "Service.qml",
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "omaFace",
+    "description": "Open omaFace settings and see whether a face is enrolled.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
   },
   "omarchy": {
     "clonedFrom": "omarchy.lock"

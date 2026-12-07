@@ -85,6 +85,15 @@ choose **Set up omaFace**.
 
 Each one can be switched off in the settings window or with `omaface disable`.
 
+### Bar
+
+omaFace also has a bar mark: it opens the settings window, and dims until a
+face is enrolled. Put it on the bar once with:
+
+```
+omarchy bar put io.github.l0adn9.omaface --section right
+```
+
 ### Ask first
 
 Unlocking the screen is something you are already doing when you sit down, so
