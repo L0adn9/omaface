@@ -503,6 +503,11 @@ POLKIT = [
   property string pendingPassword: ""
   property string faceLive: ""
   readonly property bool agentRegistered: polkitAgent.isRegistered
+  // The face check answers after the dialog has taken focus, often for the
+  // first prompt after login. Switching to the face card then hides the
+  // focused password field, and Enter went nowhere until a click; move the
+  // focus to the card's key catcher whenever the mode changes.
+  onFingerprintModeChanged: Qt.callLater(refocus)
 """,
     ),
     (
