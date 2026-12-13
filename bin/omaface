@@ -322,7 +322,8 @@ cmd_set() {
     attention | confirm | rgb_fallback | head_turns) [[ $value == on || $value == off ]] || die "$key must be on or off" ;;
     threshold_rgb) [[ $value =~ ^0\.[3-9][0-9]*$ ]] || die "threshold_rgb must be between 0.30 and 0.99" ;;
     timeout_choose) [[ $value =~ ^([5-9]|[1-9][0-9]|1[01][0-9]|120)$ ]] || die "timeout_choose must be 5-120 seconds" ;;
-    device) [[ $value == auto || $value =~ ^/dev/(video[0-9]+|v4l/by-(id|path)/[A-Za-z0-9._:-]+)$ ]] || die "device must be auto or a /dev/video path" ;;
+    device) [[ $value == auto || $value =~ ^/dev/(video[0-9]+|v4l/by-(id|path)/[A-Za-z0-9._:-]+)$ || $value =~ ^libcamera:(front|back|external)$ ]] ||
+      die "device must be auto, a /dev/video path, or libcamera:front, libcamera:back or libcamera:external" ;;
     *) die "unknown setting '$key'" ;;
   esac
   as_root set "$@"
@@ -734,7 +735,9 @@ cmd_setup() {
   if ! cam=$("$LIB/omaface-engine" probe 2>/dev/null) && ! cam=$("$LIB/omaface-engine" probe webcam 2>/dev/null); then
     echo "  Cameras on this machine:" >&2
     "$LIB/omaface-engine" cameras 2>/dev/null | sed 's/^/    /' >&2 || true
-    die "no camera found. If yours is listed above but not picked: omaface set device /dev/videoN, then omaface setup"
+    ldd "$LIB/omaface-engine" 2>/dev/null | grep -q libcamera ||
+      echo "  (Cameras that only libcamera can read, like the Surface Pro 4-6 ones, need omaFace built with libcamera installed.)" >&2
+    die "no camera found. If yours is listed above but not picked: omaface set device /dev/videoN (or libcamera:front), then omaface setup"
   fi
   [[ $(cut -f5 <<<"$cam") == webcam ]] && webcam=yes
   what="$(cut -f2 <<<"$cam") ($(cut -f1 <<<"$cam"), $(cut -f4 <<<"$cam") $(cut -f3 <<<"$cam"))"
