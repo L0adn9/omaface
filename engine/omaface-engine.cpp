@@ -376,7 +376,13 @@ class LibcameraSource {
     if (!config_ || config_->empty()) { err = "libcamera gave no configuration"; return false; }
     libcamera::StreamConfiguration& sc = config_->at(0);
     sc.pixelFormat = libcamera::formats::NV12;
-    sc.size = {640, 480};
+    // Twice the size we use, then halved here: asked for 640x480, the IPU3
+    // pipeline reads the Surface front sensor (ov5693) in its 2x2 binned
+    // mode, which the kernel driver programs with the full-resolution PLL
+    // and timing, and every frame arrives empty ("frame sync error",
+    // linux-surface#2442). 1280x960 reads it at full resolution and
+    // streams. Any other camera just gets a sharper downscale.
+    sc.size = {1280, 960};
     sc.bufferCount = std::max(sc.bufferCount, 4u);
     // Upright if the pipeline can; validate() says what it will really do.
     config_->orientation = libcamera::Orientation::Rotate0;
@@ -449,7 +455,8 @@ class LibcameraSource {
   uint32_t width() const {
     bool sideways = orientation_ == libcamera::Orientation::Rotate90 || orientation_ == libcamera::Orientation::Rotate270 ||
                     orientation_ == libcamera::Orientation::Rotate90Mirror || orientation_ == libcamera::Orientation::Rotate270Mirror;
-    return sideways ? height_ : width_;
+    uint32_t w = sideways ? height_ : width_;
+    return w > kMaxWidth ? kMaxWidth : w;
   }
 
   void close() {
@@ -522,8 +529,16 @@ class LibcameraSource {
       case O::Rotate90Mirror: cv::transpose(raw, bgr); break;
       case O::Rotate270Mirror: { cv::Mat t; cv::transpose(raw, t); cv::rotate(t, bgr, cv::ROTATE_180); break; }
     }
+    // About 640 wide, like every other camera omaFace reads.
+    if (bgr.cols > int(kMaxWidth)) {
+      cv::Mat small;
+      cv::resize(bgr, small, cv::Size(), double(kMaxWidth) / bgr.cols, double(kMaxWidth) / bgr.cols, cv::INTER_AREA);
+      bgr = small;
+    }
     return true;
   }
+
+  static constexpr uint32_t kMaxWidth = 640;
 
   std::shared_ptr<libcamera::Camera> camera_;
   bool acquired_ = false, started_ = false;
