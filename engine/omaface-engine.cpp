@@ -48,6 +48,15 @@
 #include <string>
 #include <vector>
 
+#ifdef OMAFACE_LIBCAMERA
+#include <libcamera/libcamera.h>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#endif
+
 namespace {
 
 #ifndef OMAFACE_CONFIG
@@ -165,6 +174,7 @@ struct CameraInfo {
   uint32_t width = 0, height = 0;
   int score = 0;  // higher = more certainly the IR camera
   bool ir = true; // false: a regular colour webcam (see rgb_fallback)
+  std::string libcameraId;  // set: read through libcamera, not V4L2 (path is "libcamera:<where>")
 };
 
 bool xioctl(int fd, unsigned long req, void* arg) {
@@ -266,7 +276,276 @@ bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false
   return ok;
 }
 
+#ifdef OMAFACE_LIBCAMERA
+// ------------------------------------------------------------------ libcamera
+//
+// Some laptop cameras are not UVC: raw MIPI sensors behind an ISP (Intel
+// IPU3 on Surface Pro 4 to 6, Surface Book and Go; IPU6; Qualcomm) only give
+// a picture through libcamera. Their V4L2 nodes carry raw Bayer, which
+// inspectDevice() rightly skips. These are always colour cameras (an IR
+// sensor behind such an ISP is not exposed by libcamera), so they are only a
+// webcam fallback. Each one says where it sits: the front camera is the one
+// that sees the person at the screen; a back camera never is, unless chosen
+// with device=libcamera:back.
+
+// One CameraManager per process (libcamera allows no more), started on first
+// use. Under libcamerify the V4L2 adapter already runs one, so leave it be.
+libcamera::CameraManager* cameraManager() {
+  static std::unique_ptr<libcamera::CameraManager> cm;
+  static bool tried = false;
+  if (tried) return cm.get();
+  tried = true;
+  const char* preload = getenv("LD_PRELOAD");
+  if (preload && strstr(preload, "v4l2-compat")) return nullptr;
+  setenv("LIBCAMERA_LOG_LEVELS", "*:ERROR", 0);
+  auto m = std::make_unique<libcamera::CameraManager>();
+  if (m->start() != 0) return nullptr;
+  cm = std::move(m);
+  return cm.get();
+}
+
+const char* libcameraWhere(const std::shared_ptr<libcamera::Camera>& c) {
+  auto loc = c->properties().get(libcamera::properties::Location);
+  if (!loc) return "unknown";
+  switch (*loc) {
+    case libcamera::properties::CameraLocationFront: return "front";
+    case libcamera::properties::CameraLocationBack: return "back";
+    default: return "external";
+  }
+}
+
+std::string libcameraModel(const std::shared_ptr<libcamera::Camera>& c) {
+  auto model = c->properties().get(libcamera::properties::Model);
+  return model ? std::string(*model) : c->id();
+}
+
+// Every libcamera camera, front first, then external ones, then the rest.
+std::vector<std::shared_ptr<libcamera::Camera>> libcameraCameras() {
+  std::vector<std::shared_ptr<libcamera::Camera>> all;
+  auto* cm = cameraManager();
+  if (!cm) return all;
+  all = cm->cameras();
+  auto rank = [](const std::shared_ptr<libcamera::Camera>& c) {
+    std::string w = libcameraWhere(c);
+    return w == "front" ? 0 : w == "external" ? 1 : w == "unknown" ? 2 : 3;
+  };
+  std::stable_sort(all.begin(), all.end(), [&](auto& a, auto& b) { return rank(a) < rank(b); });
+  return all;
+}
+
+void describeLibcamera(const std::shared_ptr<libcamera::Camera>& c, CameraInfo& out) {
+  out = CameraInfo{};
+  out.libcameraId = c->id();
+  out.path = std::string("libcamera:") + libcameraWhere(c);
+  out.card = libcameraModel(c) + " " + libcameraWhere(c) + " camera (" + c->id() + ")";
+  out.fourcc = V4L2_PIX_FMT_NV12;
+  out.width = 640;
+  out.height = 480;
+  out.ir = false;
+}
+
+// `want`: "front", "back", "external", a libcamera camera id, or empty for
+// automatic (front, then external; never a back camera).
+bool findLibcamera(const std::string& want, CameraInfo& out) {
+  for (auto& c : libcameraCameras()) {
+    std::string where = libcameraWhere(c);
+    bool match = want.empty() ? (where == "front" || where == "external" || where == "unknown")
+                              : (want == where || want == c->id());
+    if (!match) continue;
+    describeLibcamera(c, out);
+    return true;
+  }
+  return false;
+}
+
+// Frames from a libcamera camera, as BGR. Requests complete on libcamera's
+// own thread; grab() waits for the next one.
+class LibcameraSource {
+ public:
+  ~LibcameraSource() { close(); }
+
+  bool open(const std::string& id, std::string& err) {
+    auto* cm = cameraManager();
+    if (!cm) { err = "libcamera did not start"; return false; }
+    camera_ = cm->get(id);
+    if (!camera_) { err = "libcamera camera " + id + " is gone"; return false; }
+    if (camera_->acquire() != 0) { camera_.reset(); err = "camera busy"; return false; }
+    acquired_ = true;
+
+    config_ = camera_->generateConfiguration({libcamera::StreamRole::Viewfinder});
+    if (!config_ || config_->empty()) { err = "libcamera gave no configuration"; return false; }
+    libcamera::StreamConfiguration& sc = config_->at(0);
+    sc.pixelFormat = libcamera::formats::NV12;
+    sc.size = {640, 480};
+    sc.bufferCount = std::max(sc.bufferCount, 4u);
+    // Upright if the pipeline can; validate() says what it will really do.
+    config_->orientation = libcamera::Orientation::Rotate0;
+    if (config_->validate() == libcamera::CameraConfiguration::Invalid) { err = "libcamera configuration invalid"; return false; }
+    format_ = sc.pixelFormat;
+    if (format_ != libcamera::formats::NV12 && format_ != libcamera::formats::YUYV &&
+        format_ != libcamera::formats::RGB888 && format_ != libcamera::formats::BGR888 &&
+        format_ != libcamera::formats::XRGB8888 && format_ != libcamera::formats::XBGR8888) {
+      err = "libcamera offers no format omaFace reads (" + format_.toString() + ")";
+      return false;
+    }
+    orientation_ = config_->orientation;
+    if (camera_->configure(config_.get()) != 0) { err = "libcamera configure failed"; return false; }
+    stream_ = sc.stream();
+    width_ = sc.size.width;
+    height_ = sc.size.height;
+    stride_ = sc.stride;
+    if (format_ == libcamera::formats::NV12 && (width_ % 2 || height_ % 2)) { err = "camera gave an odd NV12 size"; return false; }
+
+    allocator_ = std::make_unique<libcamera::FrameBufferAllocator>(camera_);
+    if (allocator_->allocate(stream_) < 0) { err = "libcamera buffer allocation failed"; return false; }
+    for (auto& buffer : allocator_->buffers(stream_)) {
+      // Planes may share one dmabuf; map each one once, whole.
+      std::map<int, size_t> lengths;
+      for (auto& plane : buffer->planes()) {
+        size_t end = plane.offset + plane.length;
+        lengths[plane.fd.get()] = std::max(lengths[plane.fd.get()], end);
+      }
+      std::vector<const uint8_t*> planes;
+      for (auto& plane : buffer->planes()) {
+        int fd = plane.fd.get();
+        if (!maps_.count(fd)) {
+          void* p = mmap(nullptr, lengths[fd], PROT_READ, MAP_SHARED, fd, 0);
+          if (p == MAP_FAILED) { err = "camera mmap failed"; return false; }
+          maps_[fd] = {p, lengths[fd]};
+        }
+        planes.push_back(static_cast<const uint8_t*>(maps_[fd].first) + plane.offset);
+      }
+      planes_[buffer.get()] = planes;
+      std::unique_ptr<libcamera::Request> req = camera_->createRequest();
+      if (!req || req->addBuffer(stream_, buffer.get()) != 0) { err = "libcamera request failed"; return false; }
+      requests_.push_back(std::move(req));
+    }
+    camera_->requestCompleted.connect(this, &LibcameraSource::completed);
+    if (camera_->start() != 0) { err = "camera busy"; return false; }
+    started_ = true;
+    for (auto& r : requests_)
+      if (camera_->queueRequest(r.get()) != 0) { err = "libcamera queue failed"; return false; }
+    return true;
+  }
+
+  bool grab(cv::Mat& bgr, int timeoutMs) {
+    libcamera::Request* req = nullptr;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      if (!ready_.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&] { return !done_.empty(); })) return false;
+      req = done_.front();
+      done_.pop_front();
+    }
+    bool ok = req->status() == libcamera::Request::RequestComplete;
+    if (ok) {
+      libcamera::FrameBuffer* buffer = req->findBuffer(stream_);
+      ok = buffer && buffer->metadata().status == libcamera::FrameMetadata::FrameSuccess && convert(buffer, bgr);
+    }
+    req->reuse(libcamera::Request::ReuseBuffers);
+    if (started_) camera_->queueRequest(req);
+    return ok;
+  }
+
+  uint32_t width() const {
+    bool sideways = orientation_ == libcamera::Orientation::Rotate90 || orientation_ == libcamera::Orientation::Rotate270 ||
+                    orientation_ == libcamera::Orientation::Rotate90Mirror || orientation_ == libcamera::Orientation::Rotate270Mirror;
+    return sideways ? height_ : width_;
+  }
+
+  void close() {
+    if (camera_ && started_) {
+      camera_->stop();
+      started_ = false;
+    }
+    if (camera_) camera_->requestCompleted.disconnect(this);
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_.clear();
+    }
+    requests_.clear();
+    for (auto& m : maps_) munmap(m.second.first, m.second.second);
+    maps_.clear();
+    planes_.clear();
+    if (allocator_ && stream_) allocator_->free(stream_);
+    allocator_.reset();
+    config_.reset();
+    if (camera_ && acquired_) camera_->release();
+    acquired_ = false;
+    camera_.reset();
+    stream_ = nullptr;
+  }
+
+ private:
+  void completed(libcamera::Request* req) {
+    if (req->status() == libcamera::Request::RequestCancelled) return;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_.push_back(req);
+    }
+    ready_.notify_one();
+  }
+
+  bool convert(libcamera::FrameBuffer* buffer, cv::Mat& bgr) {
+    auto it = planes_.find(buffer);
+    if (it == planes_.end()) return false;
+    const auto& p = it->second;
+    const int w = int(width_), h = int(height_);
+    cv::Mat raw;
+    if (format_ == libcamera::formats::NV12) {
+      // Y, then interleaved U and V; the two planes need not be adjacent.
+      cv::Mat yuv(h * 3 / 2, w, CV_8UC1);
+      const uint8_t* uv = p.size() > 1 ? p[1] : p[0] + size_t(stride_) * h;
+      for (int y = 0; y < h; y++) memcpy(yuv.ptr(y), p[0] + size_t(stride_) * y, w);
+      for (int y = 0; y < h / 2; y++) memcpy(yuv.ptr(h + y), uv + size_t(stride_) * y, w);
+      cv::cvtColor(yuv, raw, cv::COLOR_YUV2BGR_NV12);
+    } else if (format_ == libcamera::formats::YUYV) {
+      cv::cvtColor(cv::Mat(h, w, CV_8UC2, const_cast<uint8_t*>(p[0]), stride_), raw, cv::COLOR_YUV2BGR_YUYV);
+    } else if (format_ == libcamera::formats::RGB888) {  // B, G, R in memory
+      cv::Mat(h, w, CV_8UC3, const_cast<uint8_t*>(p[0]), stride_).copyTo(raw);
+    } else if (format_ == libcamera::formats::BGR888) {  // R, G, B in memory
+      cv::cvtColor(cv::Mat(h, w, CV_8UC3, const_cast<uint8_t*>(p[0]), stride_), raw, cv::COLOR_RGB2BGR);
+    } else if (format_ == libcamera::formats::XRGB8888) {
+      cv::cvtColor(cv::Mat(h, w, CV_8UC4, const_cast<uint8_t*>(p[0]), stride_), raw, cv::COLOR_BGRA2BGR);
+    } else {
+      cv::cvtColor(cv::Mat(h, w, CV_8UC4, const_cast<uint8_t*>(p[0]), stride_), raw, cv::COLOR_RGBA2BGR);
+    }
+    // The sensor may sit upside down (the Surface front camera does) and the
+    // pipeline not flip it; turn the picture the rest of the way.
+    using O = libcamera::Orientation;
+    switch (orientation_) {
+      case O::Rotate0: bgr = raw; break;
+      case O::Rotate180: cv::rotate(raw, bgr, cv::ROTATE_180); break;
+      case O::Rotate90: cv::rotate(raw, bgr, cv::ROTATE_90_COUNTERCLOCKWISE); break;
+      case O::Rotate270: cv::rotate(raw, bgr, cv::ROTATE_90_CLOCKWISE); break;
+      case O::Rotate0Mirror: cv::flip(raw, bgr, 1); break;
+      case O::Rotate180Mirror: cv::flip(raw, bgr, 0); break;
+      case O::Rotate90Mirror: cv::transpose(raw, bgr); break;
+      case O::Rotate270Mirror: { cv::Mat t; cv::transpose(raw, t); cv::rotate(t, bgr, cv::ROTATE_180); break; }
+    }
+    return true;
+  }
+
+  std::shared_ptr<libcamera::Camera> camera_;
+  bool acquired_ = false, started_ = false;
+  std::unique_ptr<libcamera::CameraConfiguration> config_;
+  std::unique_ptr<libcamera::FrameBufferAllocator> allocator_;
+  libcamera::Stream* stream_ = nullptr;
+  libcamera::PixelFormat format_;
+  libcamera::Orientation orientation_ = libcamera::Orientation::Rotate0;
+  uint32_t width_ = 0, height_ = 0, stride_ = 0;
+  std::vector<std::unique_ptr<libcamera::Request>> requests_;
+  std::map<int, std::pair<void*, size_t>> maps_;
+  std::map<libcamera::FrameBuffer*, std::vector<const uint8_t*>> planes_;
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque<libcamera::Request*> done_;
+};
+#endif
+
 bool findCamera(const Config& cfg, CameraInfo& out) {
+#ifdef OMAFACE_LIBCAMERA
+  if (cfg.device.rfind("libcamera:", 0) == 0) return findLibcamera(cfg.device.substr(10), out);
+#endif
   if (cfg.device != "auto") return inspectDevice(cfg.device, out, true);
   bool any = false;
   for (int i = 0; i < 64; i++) {
@@ -276,8 +555,9 @@ bool findCamera(const Config& cfg, CameraInfo& out) {
     any = true;
   }
   if (any || !cfg.rgbFallback) return any;
-  // Preserve the preference for YUYV/MJPEG, then NV12. Use XR24 as a
-  // last resort for colour cameras exposed by libcamera's V4L2 adapter.
+  // Preserve the preference for YUYV/MJPEG, then a camera only libcamera
+  // can read (the front one), then NV12. Use XR24 as a last resort for
+  // colour cameras exposed by libcamera's V4L2 adapter.
   CameraInfo fallback;
   for (int i = 0; i < 64; i++) {
     CameraInfo info;
@@ -290,6 +570,9 @@ bool findCamera(const Config& cfg, CameraInfo& out) {
         (fallback.fourcc == V4L2_PIX_FMT_XBGR32 && info.fourcc == V4L2_PIX_FMT_NV12))
       fallback = info;
   }
+#ifdef OMAFACE_LIBCAMERA
+  if (findLibcamera("", out)) return true;
+#endif
   if (fallback.path.empty()) return false;
   out = fallback;
   return true;
@@ -300,6 +583,15 @@ class Camera {
   ~Camera() { close(); }
 
   bool open(const CameraInfo& info, std::string& err) {
+#ifdef OMAFACE_LIBCAMERA
+    if (!info.libcameraId.empty()) {
+      lc_ = std::make_unique<LibcameraSource>();
+      ir_ = false;
+      if (!lc_->open(info.libcameraId, err)) { lc_.reset(); return false; }
+      width_ = lc_->width();
+      return true;
+    }
+#endif
     fd_ = ::open(info.path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) { err = std::string("cannot open camera: ") + strerror(errno); return false; }
 
@@ -420,6 +712,15 @@ class Camera {
   // when asked for, is the BGR frame the face models take (an IR frame is
   // simply repeated in all three channels).
   bool grab(cv::Mat& out, int timeoutMs, cv::Mat* colour = nullptr) {
+#ifdef OMAFACE_LIBCAMERA
+    if (lc_) {
+      cv::Mat bgr;
+      if (!lc_->grab(bgr, timeoutMs)) return false;
+      cv::cvtColor(bgr, out, cv::COLOR_BGR2GRAY);
+      if (colour) *colour = bgr;
+      return true;
+    }
+#endif
     pollfd p{fd_, POLLIN, 0};
     int r;
     do r = poll(&p, 1, timeoutMs); while (r < 0 && errno == EINTR);
@@ -529,6 +830,9 @@ class Camera {
  public:
 
   void close() {
+#ifdef OMAFACE_LIBCAMERA
+    lc_.reset();
+#endif
     if (fd_ < 0) return;
     if (streaming_) {
       v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -550,6 +854,9 @@ class Camera {
   uint32_t width_ = 0, height_ = 0;
   size_t stride_ = 0, bytesPerPixel_ = 0;
   std::vector<std::pair<void*, size_t>> buffers_;
+#ifdef OMAFACE_LIBCAMERA
+  std::unique_ptr<LibcameraSource> lc_;
+#endif
 };
 
 // min_face_width is set for a 640-pixel-wide camera; scale it so a face at
@@ -2094,6 +2401,19 @@ int listCameras() {
     printf("%s\t%s\t%s\t%s\n", path.c_str(), reinterpret_cast<const char*>(cap.card), formats.c_str(), verdict.c_str());
     shown++;
   }
+#ifdef OMAFACE_LIBCAMERA
+  // Cameras only libcamera can read (their V4L2 nodes carry raw Bayer).
+  for (auto& c : libcameraCameras()) {
+    CameraInfo info;
+    describeLibcamera(c, info);
+    std::string where = libcameraWhere(c);
+    std::string verdict = have && chosen.libcameraId == c->id() ? "used by omaFace"
+                        : where == "back" ? "back camera, not used"
+                        : "colour camera (libcamera)";
+    printf("%s\t%s\t%s\t%s\n", info.path.c_str(), info.card.c_str(), "libcamera", verdict.c_str());
+    shown++;
+  }
+#endif
   if (!shown) printf("no cameras\n");
   return have ? 0 : 1;
 }

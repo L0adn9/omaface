@@ -167,6 +167,27 @@ service yet**: the scanner would also have to run through `libcamerify` and be
 allowed to reach the camera's media devices, which omaFace does not set up.
 Their infrared sensor is not supported.
 
+### Cameras behind an ISP (Surface Pro 4-6, Surface Book, Surface Go)
+
+Some laptops have raw MIPI sensors behind an image processor (Intel IPU3 on
+the Surface Pro 4, 2017 and 6, Surface Book and Surface Go) instead of a USB
+webcam: their `/dev/video` nodes only carry raw Bayer data. When omaFace is
+built with libcamera installed (`pacman -S libcamera libcamera-ipa`; the
+package always is), it reads these cameras through libcamera directly,
+installed service included, and uses the **front** camera as the webcam,
+turned upright if the sensor sits upside down. A back camera is never picked
+on its own; `omaface set device libcamera:back` (or `libcamera:front`,
+`libcamera:external`) chooses one by hand. `omaface cameras` lists them:
+
+```text
+libcamera:front  ov5693 front camera (\_SB_.PCI0.I2C2.CAMF)  libcamera  used by omaFace
+libcamera:back   ov8865 back camera (\_SB_.PCI0.I2C3.CAMR)   libcamera  back camera, not used
+```
+
+The IR sensor on these Surfaces (ov7251) is not exposed by libcamera, so
+they run in webcam mode. If `cam -c 2 -C 30` (libcamera-tools) gives only
+black frames from the front camera, that is the kernel driver, not omaFace.
+
 ## How it works
 
 <p align="center">

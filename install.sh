@@ -47,6 +47,12 @@ make -C "$build/engine" -s clean all PREFIX=/usr/local
 if ! "$build/engine/omaface-engine" probe >/dev/null 2>&1 && ! "$build/engine/omaface-engine" probe webcam >/dev/null 2>&1; then
   echo "  Cameras on this machine:" >&2
   "$build/engine/omaface-engine" cameras 2>/dev/null | sed 's/^/    /' >&2 || true
+  # Raw MIPI sensors (Surface Pro 4-6, Surface Book and Go: Intel IPU3) give
+  # no picture over plain V4L2; the engine reads them through libcamera when
+  # it is built with it.
+  if ! pkg-config --exists libcamera && compgen -G '/dev/media*' >/dev/null; then
+    echo "  This laptop may have a camera only libcamera can read: install libcamera libcamera-ipa, then run ./install.sh again." >&2
+  fi
   fail "no camera found; nothing was changed"
 fi
 echo "  ok"
