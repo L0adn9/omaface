@@ -21,6 +21,9 @@ AmbientCapabilities=
 NoNewPrivileges=yes
 DevicePolicy=closed
 DeviceAllow=char-video4linux rw
+# Snapdragon X IR cameras: the scanner links the sensor through the camera
+# pipeline on its media device first (see findPipelineCamera).
+DeviceAllow=char-media rw
 PrivateNetwork=yes
 PrivateTmp=yes
 ProtectSystem=strict

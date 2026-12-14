@@ -165,7 +165,21 @@ libcamerify ./engine/omaface-engine probe webcam
 It should say `XR24` and `webcam`. **This does not work in the installed
 service yet**: the scanner would also have to run through `libcamerify` and be
 allowed to reach the camera's media devices, which omaFace does not set up.
-Their infrared sensor is not supported.
+
+### IR cameras behind a camera pipeline (Snapdragon X)
+
+On Snapdragon X laptops the IR camera is not a USB camera: its sensor sits in
+Qualcomm's camera pipeline (CAMSS), and the video device only gives pictures
+once the sensor is linked through to it. omaFace finds a greyscale sensor
+there, links it to the second capture path (the first one is libcamera's, for
+the colour camera), and reads it like any IR camera. If the board describes
+the IR light as the sensor's flash, omaFace switches it on while it scans and
+off afterwards.
+
+Tested on the Lenovo Yoga Slim 7x (83ED), whose ST VD55G0 IR sensor needs
+Omarchy's `linux-omarchy-dtbs` with the camera described
+([omacom/omarchy-pkgs#5691](https://github.com/omacom/omarchy-pkgs/pull/5691));
+`omaface cameras` should list `vd55g0` as used by omaFace.
 
 ## How it works
 
