@@ -30,6 +30,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -931,6 +932,14 @@ bool hasActiveLocalSession(uid_t uid) {
   return found;
 }
 
+// Greetd runs its login screen as the dedicated `greeter` account on a local
+// seat. Require that active local greeter session (not just any user session).
+bool hasActiveGreeterSession() {
+  passwd* greeter = getpwnam("greeter");
+  if (!greeter) return false;
+  return hasActiveLocalSession(greeter->pw_uid);
+}
+
 std::string failPath(uid_t uid) { return std::string(kRunDir) + "/fail-" + std::to_string(uid); }
 
 // Consecutive "a face was seen and it was not you" results.
@@ -956,6 +965,35 @@ void writeFailures(uid_t uid, const Failures& f) {
   if (f.count == 0) { unlink(path.c_str()); return; }
   std::ofstream out(path, std::ios::trunc);
   out << f.count << " " << f.last << " " << (f.sticky ? 1 : 0) << "\n";
+}
+
+// Clear any prior pam_faillock password failures when face login succeeds,
+// matching pam_faillock authsucc without complicating autologin's pam_setcred.
+void resetFaillock(const std::string& user) {
+  if (access("/usr/bin/faillock", X_OK) != 0) return;
+  pid_t pid = fork();
+  if (pid == 0) {
+    int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
+      dup2(devnull, STDOUT_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) ::close(devnull);
+    }
+    char* const argv[] = {
+        const_cast<char*>("/usr/bin/faillock"),
+        const_cast<char*>("--user"),
+        const_cast<char*>(user.c_str()),
+        const_cast<char*>("--reset"),
+        nullptr,
+    };
+    execv("/usr/bin/faillock", argv);
+    _exit(127);
+  }
+  if (pid > 0) {
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  }
 }
 
 // Live state for the lock screen and polkit dialog animation. World-readable,
@@ -1309,6 +1347,37 @@ int choose(const std::string& choice) {
   return finish("ok");
 }
 
+// READY <user>, from the greetd greeter launcher or UI to check whether face
+// login is active and ready for <user> without exposing faces.yml.
+int ready(const std::string& user) {
+  if (user.empty()) return finish("error bad-request");
+  ucred cred{};
+  socklen_t len = sizeof cred;
+  if (getsockopt(STDIN_FILENO, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return finish("error no-peer");
+  passwd* pw = getpwnam(user.c_str());
+  if (!pw) return finish("error unknown-user");
+  const uid_t targetUid = pw->pw_uid;
+  passwd* greeter = getpwnam("greeter");
+  bool isGreeter = greeter && cred.uid == greeter->pw_uid;
+  if (cred.uid != 0 && cred.uid != targetUid && !isGreeter) return finish("denied peer");
+
+  Config cfg = loadConfig();
+  if (!cfg.login) return finish("not-ready disabled");
+  if (lidClosed()) return finish("not-ready lid-closed");
+  CameraInfo info;
+  if (!findCamera(cfg, info)) return finish("not-ready no-camera");
+  const bool rgb = !info.ir;
+  auto gallery = loadGallery(user);
+  gallery.erase(std::remove_if(gallery.begin(), gallery.end(),
+                               [&](const Appearance& a) { return (a.kind == "rgb") != rgb; }),
+                gallery.end());
+  if (gallery.empty()) return finish("not-ready not-enrolled");
+  const int lockoutAt = rgb ? kLockoutFailuresRgb : kLockoutFailures;
+  Failures fails = readFailures(targetUid);
+  if (fails.count >= lockoutAt) return finish("locked-out");
+  return finish("ready");
+}
+
 int serve() {
   std::string line;
   if (!readLine(STDIN_FILENO, line, 3000)) return finish("error bad-request");
@@ -1318,6 +1387,7 @@ int serve() {
   ss >> verb >> req.user >> req.service;
   if (verb == "CHOOSE") return choose(req.user);
   if (verb == "RESET") return resetStrikes();
+  if (verb == "READY") return ready(req.user);
   if (verb != "VERIFY" || req.user.empty() || req.service.empty()) return finish("error bad-request");
 
   // The peer may only ask about itself, unless it is root (sudo, polkit).
@@ -1332,10 +1402,11 @@ int serve() {
   Config cfg = loadConfig();
   std::string key;
   double timeout = 0;
-  bool enabled = false, needsSession = false, needsSeat = false, test = false;
+  bool enabled = false, needsSession = false, needsSeat = false, needsGreeterSeat = false, test = false;
   if (req.service == "sudo") { key = "sudo"; enabled = cfg.sudo; timeout = cfg.timeoutSudo; needsSession = true; }
   else if (req.service == "polkit-1") { key = "polkit"; enabled = cfg.polkit; timeout = cfg.timeoutPolkit; needsSession = true; }
   else if (req.service == "sddm") { key = "login"; enabled = cfg.login; timeout = cfg.timeoutLogin; needsSeat = true; }
+  else if (req.service == "omarchy-login") { key = "login"; enabled = cfg.login; timeout = cfg.timeoutLogin; needsGreeterSeat = true; }
   else if (req.service == "omaface-lock") { key = "lock"; enabled = cfg.lock; timeout = cfg.timeoutLock; }
   else if (req.service == "omaface-test") { key = "test"; enabled = true; timeout = 8.0; test = true; }
   else return finish("disabled unknown-service");
@@ -1366,9 +1437,10 @@ int serve() {
   if (lidClosed()) { writeStatus(key, "unavailable", 0); return finish("unavailable lid-closed"); }
   if (needsSession && !hasActiveLocalSession(uid)) return finish("unavailable no-local-session");
   if (needsSeat && !hasActiveLocalSession((uid_t)-1)) return finish("unavailable no-local-seat");
+  if (needsGreeterSeat && !hasActiveGreeterSession()) return finish("unavailable no-local-seat");
 
   Failures fails = readFailures(uid);
-  if (!test && fails.count >= lockoutAt) return finish("locked-out");
+  if (!test && fails.count >= lockoutAt) { writeStatus(key, "locked-out", 0); return finish("locked-out"); }
 
   long seq = (long)time(nullptr) * 1000 + getpid() % 1000;
   unlink(choicePath(uid).c_str());  // a choice only counts for the prompt it was made in
@@ -1395,7 +1467,9 @@ int serve() {
 
   FaceModels models;
   std::string err;
+  if (clientGone()) return 1;
   if (!models.load(err)) { fprintf(stderr, "%s\n", err.c_str()); return finish("error models"); }
+  if (clientGone()) return 1;
 
   Camera cam;
   if (!cam.open(info, err)) {
@@ -1409,6 +1483,7 @@ int serve() {
   if (cfg.attention && !attention.load(err)) { fprintf(stderr, "%s\n", err.c_str()); return finish("error models"); }
   Liveness liveness;
   if (rgb && !liveness.load(err)) { fprintf(stderr, "%s\n", err.c_str()); return finish("error models"); }
+  if (clientGone()) { cam.close(); return 1; }
 
   writeStatus(key, "scanning", seq);
   sendLine("STATUS scanning");
@@ -1550,6 +1625,7 @@ int serve() {
         }
         if (turns != "ok") {
           cam.close();
+          if (clientGone()) { writeStatus(key, "idle", seq); return 1; }
           writeStatus(key, "failure", seq);
           if (!test) {
             fails.count++;
@@ -1561,8 +1637,12 @@ int serve() {
         }
       }
       cam.close();
+      if (clientGone()) { writeStatus(key, "idle", seq); return 1; }
       writeStatus(key, "success", seq);
-      if (!test) writeFailures(uid, Failures{});
+      if (!test) {
+        writeFailures(uid, Failures{});
+        if (key == "login") resetFaillock(req.user);
+      }
       return finish("ok");
     } else if (lastStatus != "face") {
       sendLine("STATUS face");
@@ -1570,6 +1650,7 @@ int serve() {
     }
   }
   cam.close();
+  if (clientGone()) { writeStatus(key, "idle", seq); return 1; }
   if (rgb && notLive >= needed && notLive > inattentive) {
     writeStatus(key, "failure", seq);
     if (!test) {
