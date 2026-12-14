@@ -1,0 +1,93 @@
+#!/bin/bash
+# Per-launch dispatcher for Omarchy's greetd greeter (runs as the `greeter`
+# user). Checks whether omaFace login is active, ready for this user, and
+# matches Omarchy's current upstream greeter files. On any mismatch, failure,
+# or quick crash it falls straight back to Omarchy's stock greeter.
+
+set -euo pipefail
+
+STOCK=/usr/share/omarchy/default/splash/greeter
+GREETER_DIR=/var/lib/omaface/greeter
+RUNTIME=${XDG_RUNTIME_DIR:-}
+[[ -n $RUNTIME && -d $RUNTIME && -w $RUNTIME ]] || exec "$STOCK" "$@"
+FALLBACK_MARK=$RUNTIME/omaface-greeter-fallback
+QS_FAIL_MARK=$RUNTIME/omaface-greeter-qs-failed
+INTENT_SOCK=$RUNTIME/omaface-login.sock
+
+fallback() {
+  exec "$STOCK" "$@"
+}
+
+# Previous launch crashed quickly on this boot: stay on stock Omarchy greeter.
+[[ -e $FALLBACK_MARK ]] && fallback "$@"
+
+# Patched greeter must exist and still match Omarchy's current upstream files.
+[[ -x $GREETER_DIR/greeter && -r $GREETER_DIR/upstream.json ]] || fallback "$@"
+[[ -S /run/omaface.sock ]] || fallback "$@"
+
+# Resolve the target user the same way Omarchy's stock greeter does.
+user=${1:-}
+if [[ -z $user ]] || ! getent passwd "$user" >/dev/null; then
+  user=$(getent passwd | awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1; exit }')
+fi
+[[ -n $user ]] || fallback "$@"
+
+# Verify upstream + builder hashes AND ask the root engine whether face login
+# is enabled and ready for this user (camera present, enrolled, not disabled).
+if ! python3 -I - "$GREETER_DIR/upstream.json" "$user" <<'PY'
+import hashlib, json, os, socket, sys
+
+meta_path, user = sys.argv[1], sys.argv[2]
+data = json.load(open(meta_path))
+tools_dir = data.get("tools_dir") or ""
+tools = data.get("tools") or {}
+if not tools_dir or not tools:
+    sys.exit(1)
+groups = (
+    (data["upstream"], data["sha256"]),
+    (data.get("source", ""), data.get("own", {})),
+    (tools_dir, tools),
+)
+for base, hashes in groups:
+    for rel, digest in hashes.items():
+        if hashlib.sha256(open(os.path.join(base, rel), "rb").read()).hexdigest() != digest:
+            sys.exit(1)
+
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(1.5)
+s.connect("/run/omaface.sock")
+s.sendall(f"READY {user}\n".encode())
+buf = b""
+while b"\n" not in buf and len(buf) < 256:
+    chunk = s.recv(256 - len(buf))
+    if not chunk:
+        break
+    buf += chunk
+s.close()
+reply = buf.split(b"\n", 1)[0].decode(errors="replace").strip()
+if reply != "RESULT ready":
+    sys.exit(1)
+PY
+then
+  fallback "$@"
+fi
+
+# Clear any stale intent socket or Quickshell failure marker before launching.
+rm -f "$INTENT_SOCK" "$QS_FAIL_MARK"
+
+start_ts=$(date +%s)
+set +e
+"$GREETER_DIR/greeter" "$@"
+rc=$?
+set -e
+rm -f "$INTENT_SOCK"
+
+# If Quickshell failed (even if Hyprland itself exited cleanly) or the greeter
+# exited non-zero quickly after startup, pin this boot to stock Omarchy and
+# launch it immediately so the user never sees a crash loop.
+if [[ -e $QS_FAIL_MARK ]] || (( rc != 0 && $(date +%s) - start_ts < 5 )); then
+  rm -f "$QS_FAIL_MARK"
+  : >"$FALLBACK_MARK" 2>/dev/null || true
+  fallback "$@"
+fi
+exit "$rc"

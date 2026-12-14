@@ -79,7 +79,7 @@ choose **Set up omaFace**.
 | Place  | When it scans | Notes |
 |--------|---------------|-------|
 | lock   | on activity after locking (key, pointer, a click on the mark), and right after waking from sleep | a lock you just asked for is not undone while you still sit there |
-| login  | when the login screen appears; Enter on the empty field scans again | SDDM as the login manager, and a face enrolled |
+| login  | when the login screen appears; Enter on the empty field scans again | Omarchy greetd (4.6+) or SDDM (4.0–4.5), and a face enrolled |
 | sudo   | after you press Enter at the omaFace prompt | any other key goes to the password; typed keys are not echoed while it looks |
 | polkit | after you click the mark or press Enter | typing goes straight to the password field, nothing lost |
 
@@ -259,9 +259,7 @@ omaface uninstall           put everything back the way Omarchy had it
 * **Lock screen misbehaving**: `omarchy plugin disable io.github.l0adn9.omaface` (brings
   back `omarchy.lock`), `omarchy plugin enable omarchy.polkit`, then
   `omarchy restart shell`. The same commands work from a TTY (Ctrl+Alt+F3).
-* **Login screen misbehaving**: `sudo rm /etc/sddm.conf.d/20-omaface.conf`
-  returns to Omarchy's theme. SDDM also falls back to its built-in theme on a
-  broken one.
+* **Login screen misbehaving**: on greetd (Omarchy 4.6+), `sudo rm /etc/systemd/system/greetd.service.d/50-omaface.conf && sudo systemctl daemon-reload` (and a quick crash automatically falls back to Omarchy's stock greeter); on SDDM, `sudo rm /etc/sddm.conf.d/20-omaface.conf` returns to Omarchy's theme.
 * `omaface doctor` checks every part and names the fix.
 
 Doesn't work on your laptop, or works and you want to say so? [Open a camera
@@ -305,9 +303,10 @@ The package installs under `/usr`, the git install under `/usr/local`
 | Path | What |
 |------|------|
 | `/etc/omaface/config` | places, attention, ask first, webcam, thresholds, timeouts |
-| `/var/lib/omaface/` | enrolled faces, PAM backups |
-| `/etc/pam.d/{sudo,polkit-1,sddm}` | one marked line each; `omaface-lock` |
-| `/etc/sddm.conf.d/20-omaface.conf` | selects the login theme once a face is enrolled |
+| `/var/lib/omaface/` | enrolled faces, PAM backups, built greetd login screen |
+| `/etc/pam.d/{sudo,polkit-1,omarchy-login,sddm}` | marked omaFace block/line each; `omaface-lock` |
+| `/etc/systemd/system/greetd.service.d/50-omaface.conf` | greetd login dispatcher (leaves `/etc/greetd/config.toml` untouched) |
+| `/etc/sddm.conf.d/20-omaface.conf` | selects the SDDM login theme once a face is enrolled |
 | `~/.config/omarchy/plugins/io.github.l0adn9.omaface/` | lock screen, polkit dialog, settings |
 | `~/.config/omarchy/hooks/post-update.d/omaface` | runs the doctor after updates |
 

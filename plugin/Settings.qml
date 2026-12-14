@@ -54,7 +54,7 @@ Item {
   readonly property bool webcam: status.cameraKind === "webcam"
   readonly property var places: status.places || ({})
   readonly property bool authPending: actionProc.running || (enrollProc.running && enrollPhase === "auth")
-  // Login is only offered where the installer found SDDM as the login manager.
+  // Login is only offered where the installer found a supported login manager (greetd or SDDM).
   readonly property var visiblePlaceRows: placeRows.filter(function(row) {
     return row.key !== "login" || status.loginSupported !== false
   })
@@ -75,7 +75,11 @@ Item {
   }
 
   function placeDetail(row) {
-    if (row.key === "login" && status.autologin === true) return "Skipped: SDDM signs you in automatically"
+    if (row.key === "login" && status.autologin === true) {
+      return status.loginBackend === "greetd"
+        ? "Automatic login skips boot; works after signing out"
+        : "Skipped: SDDM signs you in automatically"
+    }
     return webcam && status.headTurns === true ? row.webcam : row.ir
   }
 

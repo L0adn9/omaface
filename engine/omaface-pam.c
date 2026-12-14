@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +26,8 @@
 // Waiting for the person to choose omaFace or the password (the engine's
 // timeout_choose is at most 120 s).
 #define CHOOSE_DEADLINE_MS 125000
+// Bounded handshake with the greetd greeter's private intent socket.
+#define GREETER_HANDSHAKE_MS 250
 
 static int tty_fd = -1;
 static struct termios tty_saved;
@@ -102,6 +105,104 @@ static int password_was_typed(void) {
   return typed;
 }
 
+// Omarchy 4.6 greetd login screen: ask the patched greeter over its private
+// intent socket whether this PAM session is an armed face scan ("FACE") or
+// ordinary password login. Missing socket (stock greeter), timeout, wrong
+// peer, or anything other than "FACE" falls straight through to the password.
+// The socket stays open so the greeter receives live status and can send
+// "CANCEL" (or close) the moment the person starts typing.
+static int connect_greeter_intent(const char* user) {
+  struct passwd* pw = getpwnam("greeter");
+  if (!pw) return -1;
+
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof addr);
+  addr.sun_family = AF_UNIX;
+  int n = snprintf(addr.sun_path, sizeof addr.sun_path, "/run/user/%lu/omaface-login.sock",
+                   (unsigned long)pw->pw_uid);
+  if (n <= 0 || n >= (int)sizeof addr.sun_path) return -1;
+
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return -1;
+  if (connect(fd, (struct sockaddr*)&addr, sizeof addr) != 0) {
+    if (errno != EINPROGRESS) { close(fd); return -1; }
+    struct pollfd p = {fd, POLLOUT, 0};
+    int r;
+    do r = poll(&p, 1, GREETER_HANDSHAKE_MS); while (r < 0 && errno == EINTR);
+    int err = 0;
+    socklen_t elen = sizeof err;
+    if (r <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+      close(fd);
+      return -1;
+    }
+  }
+
+  struct ucred cred;
+  socklen_t clen = sizeof cred;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || cred.uid != pw->pw_uid) {
+    close(fd);
+    return -1;
+  }
+
+  char hello[128];
+  int hlen = snprintf(hello, sizeof hello, "HELLO %s\n", user);
+  if (hlen <= 0 || hlen >= (int)sizeof hello ||
+      send(fd, hello, (size_t)hlen, MSG_NOSIGNAL) != hlen) {
+    close(fd);
+    return -1;
+  }
+
+  char reply[64];
+  size_t used = 0;
+  long deadline = now_ms() + GREETER_HANDSHAKE_MS;
+  while (used < sizeof reply - 1) {
+    long left = deadline - now_ms();
+    if (left <= 0) break;
+    struct pollfd p = {fd, POLLIN, 0};
+    int r = poll(&p, 1, (int)left);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    ssize_t got = read(fd, reply + used, sizeof reply - 1 - used);
+    if (got <= 0) break;
+    used += (size_t)got;
+    reply[used] = 0;
+    char* nl = memchr(reply, '\n', used);
+    if (nl) {
+      int has_trailing = (size_t)(nl + 1 - reply) < used;
+      *nl = 0;
+      if (nl > reply && nl[-1] == '\r') nl[-1] = 0;
+      // Reject trailing bytes (e.g. a coalesced CANCEL\n right after FACE\n).
+      if (!strcmp(reply, "FACE") && !has_trailing) return fd;
+      break;
+    }
+  }
+  close(fd);
+  return -1;
+}
+
+static int greeter_cancelled(int gfd) {
+  if (gfd < 0) return 0;
+  struct pollfd p = {gfd, POLLIN, 0};
+  int r = poll(&p, 1, 0);
+  if (r <= 0) return 0;
+  if (p.revents & (POLLHUP | POLLERR | POLLNVAL)) return 1;
+  if (p.revents & POLLIN) {
+    char c = 0;
+    ssize_t n = recv(gfd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (n <= 0) return 1;
+    return 1;  // any message after FACE is CANCEL
+  }
+  return 0;
+}
+
+static int send_greeter(int gfd, const char* line) {
+  if (gfd < 0) return 0;
+  char msg[544];
+  int n = snprintf(msg, sizeof msg, "%s\n", line);
+  if (n <= 0 || n >= (int)sizeof msg) return -1;
+  return send(gfd, msg, (size_t)n, MSG_NOSIGNAL | MSG_DONTWAIT) == n ? 0 : -1;
+}
+
 int main(void) {
   // Die with whoever asked (lock screen, polkit, sudo), so an aborted prompt
   // never leaves the camera running. Checked again in case the parent was
@@ -121,6 +222,12 @@ int main(void) {
   if (!strcmp(service, "sddm") && password_was_typed()) return 1;
   if (launched_remotely()) return 1;
 
+  int greeter_fd = -1;
+  if (!strcmp(service, "omarchy-login")) {
+    greeter_fd = connect_greeter_intent(user);
+    if (greeter_fd < 0) return 1;
+  }
+
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_signal;
@@ -131,17 +238,29 @@ int main(void) {
   signal(SIGPIPE, SIG_IGN);
 
   int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (sock < 0) return 1;
+  if (sock < 0) { if (greeter_fd >= 0) close(greeter_fd); return 1; }
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof addr);
   addr.sun_family = AF_UNIX;
   strncpy(addr.sun_path, SOCKET_PATH, sizeof addr.sun_path - 1);
-  if (connect(sock, (struct sockaddr*)&addr, sizeof addr) != 0) return 1;
+  if (connect(sock, (struct sockaddr*)&addr, sizeof addr) != 0) {
+    close(sock);
+    if (greeter_fd >= 0) { send_greeter(greeter_fd, "RESULT unavailable service"); close(greeter_fd); }
+    return 1;
+  }
 
   char request[160];
   int len = snprintf(request, sizeof request, "VERIFY %s %s\n", user, service);
-  if (len <= 0 || len >= (int)sizeof request) return 1;
-  if (send(sock, request, len, MSG_NOSIGNAL) != len) return 1;
+  if (len <= 0 || len >= (int)sizeof request) {
+    close(sock);
+    if (greeter_fd >= 0) close(greeter_fd);
+    return 1;
+  }
+  if (send(sock, request, len, MSG_NOSIGNAL) != len) {
+    close(sock);
+    if (greeter_fd >= 0) close(greeter_fd);
+    return 1;
+  }
 
   // sudo in a terminal: ask omaFace or password with a single key, show
   // progress, keep typed-ahead keys from echoing in the clear while the
@@ -168,13 +287,14 @@ int main(void) {
   while (!done) {
     long left = deadline - now_ms();
     if (left <= 0) break;
-    struct pollfd fds[2] = {{sock, POLLIN, 0}, {tty_fd, POLLIN, 0}};
-    int nfds = tty_fd >= 0 && tty_changed ? 2 : 1;
+    int extra_fd = (tty_fd >= 0 && tty_changed) ? tty_fd : greeter_fd;
+    struct pollfd fds[2] = {{sock, POLLIN, 0}, {extra_fd, POLLIN, 0}};
+    int nfds = extra_fd >= 0 ? 2 : 1;
     int r = poll(fds, nfds, (int)left);
     if (r < 0 && errno == EINTR) continue;
     if (r <= 0) break;
 
-    if (nfds == 2 && (fds[1].revents & POLLIN)) {
+    if (nfds == 2 && extra_fd == tty_fd && (fds[1].revents & POLLIN)) {
       char key[16];
       ssize_t k = read(tty_fd, key, sizeof key);  // a whole key, escape sequences included
       if (choosing && k > 0 && (key[0] == '\n' || key[0] == '\r')) {
@@ -191,6 +311,11 @@ int main(void) {
       }
       break;
     }
+    if (nfds == 2 && extra_fd == greeter_fd && (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+      char gbuf[64];
+      (void)!read(greeter_fd, gbuf, sizeof gbuf);
+      break;
+    }
     if (!(fds[0].revents & (POLLIN | POLLHUP | POLLERR))) continue;
     ssize_t n = read(sock, buf + used, sizeof buf - 1 - used);
     if (n <= 0) break;
@@ -200,6 +325,14 @@ int main(void) {
     char* line;
     while ((line = memchr(buf, '\n', used)) != NULL) {
       *line = 0;
+      if (greeter_fd >= 0 && (!strncmp(buf, "STATUS ", 7) || !strncmp(buf, "RESULT ", 7))) {
+        if (!strcmp(buf, "RESULT ok") && (greeter_cancelled(greeter_fd) || send_greeter(greeter_fd, buf) != 0)) {
+          ok = 0;
+          done = 1;
+          break;
+        }
+        if (strcmp(buf, "RESULT ok") != 0) (void)send_greeter(greeter_fd, buf);
+      }
       if (!strcmp(buf, "STATUS choose")) {
         // Nothing is scanned until the person asks for it.
         choosing = 1;
@@ -242,6 +375,7 @@ int main(void) {
   }
   if (!done && tty_fd >= 0) say("", 0);
   close(sock);
+  if (greeter_fd >= 0) close(greeter_fd);
   restore_tty();
   return ok ? 0 : 1;
 }

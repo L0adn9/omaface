@@ -18,6 +18,9 @@ PAM_ANCHORS_POLKIT=(
 PAM_ANCHORS_SDDM=(
   '^auth[[:space:]]+(include|substack)[[:space:]]+system-login'
 )
+PAM_ANCHORS_GREETD=(
+  '^auth[[:space:]]+(include|substack)[[:space:]]+greetd([[:space:]]|$)'
+)
 
 # pam_anchor <file> <anchor...>: the first anchor that occurs exactly once.
 pam_anchor() {
@@ -45,9 +48,68 @@ polkit_pam_file() {
   fi
 }
 
-# The login screen only applies when SDDM is the display manager.
+# Display manager detection: Omarchy 4.0–4.5 uses SDDM, Omarchy 4.6+ uses greetd.
 sddm_in_use() {
   [[ $(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null) == */sddm.service ]]
+}
+
+greetd_in_use() {
+  [[ $(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null) == */greetd.service ]]
+}
+
+# Only qualify Omarchy's greetd layout (omarchy-login service, greeter user,
+# Omarchy splash greeter command and QML sources), not arbitrary greetd setups.
+greetd_config_supported() {
+  [[ -r /etc/greetd/config.toml ]] || return 1
+  [[ -f /usr/share/omarchy/default/splash/greeter && -f /usr/share/omarchy/default/splash/ui/greeter.qml ]] || return 1
+  python3 -I - /etc/greetd/config.toml <<'PY' >/dev/null 2>&1
+import re, shlex, sys, tomllib
+data = tomllib.load(open(sys.argv[1], "rb"))
+if (data.get("general") or {}).get("service") != "omarchy-login":
+    sys.exit(1)
+default = data.get("default_session") or {}
+if default.get("user") != "greeter":
+    sys.exit(1)
+parts = shlex.split(default.get("command") or "")
+if not parts or parts[0] != "/usr/share/omarchy/default/splash/greeter" or len(parts) > 2:
+    sys.exit(1)
+if len(parts) == 2 and not re.match(r"^[a-z_][a-z0-9_-]*[$]?$", parts[1]):
+    sys.exit(1)
+PY
+}
+
+# Which login screen backend this machine can use: greetd, sddm, or none.
+login_backend() {
+  if greetd_in_use && greetd_config_supported && pam_anchor /etc/pam.d/omarchy-login "${PAM_ANCHORS_GREETD[@]}" >/dev/null; then
+    echo greetd
+  elif sddm_in_use && pam_anchor /etc/pam.d/sddm "${PAM_ANCHORS_SDDM[@]}" >/dev/null; then
+    echo sddm
+  else
+    echo none
+  fi
+}
+
+# greetd autologin ([initial_session] in /etc/greetd/config.toml) signs the
+# user in on initial boot; the login screen still appears after signing out.
+greetd_autologin_user() {
+  [[ -r /etc/greetd/config.toml ]] || return 0
+  python3 -I - /etc/greetd/config.toml <<'PY' 2>/dev/null || true
+import sys, tomllib
+data = tomllib.load(open(sys.argv[1], "rb"))
+init = data.get("initial_session") or {}
+user = init.get("user") or ""
+cmd = init.get("command") or ""
+if user and cmd:
+    print(user)
+PY
+}
+
+login_autologin_user() {
+  if greetd_in_use; then
+    greetd_autologin_user
+  elif sddm_in_use; then
+    sddm_autologin_user
+  fi
 }
 
 # The login screen's drop-in: the omaFace theme, and permission for it to read
@@ -82,8 +144,7 @@ sddm_autologin_user() {
 }
 
 # omaface_preflight: can omaFace be set up here? Says why not on stderr and
-# fails, before anything is changed. Sets OMAFACE_LOGIN to yes when the login
-# screen can have it too (SDDM is the display manager), else no.
+# fails, before anything is changed. Sets OMAFACE_LOGIN to greetd, sddm, or no.
 omaface_preflight() {
   if ! command -v omarchy >/dev/null || ! command -v omarchy-shell >/dev/null; then
     echo "this is for Omarchy 4 (omarchy and omarchy-shell not found)" >&2
@@ -106,16 +167,24 @@ omaface_preflight() {
     echo "$polkit_file has a layout omaFace does not recognize; nothing was changed" >&2
     return 1
   fi
-  # The login screen needs SDDM as the display manager. Without it the other
-  # three places still work and login stays off.
-  OMAFACE_LOGIN=no
-  if sddm_in_use && pam_anchor /etc/pam.d/sddm "${PAM_ANCHORS_SDDM[@]}" >/dev/null; then
-    OMAFACE_LOGIN=yes
+  # The login screen supports Omarchy's greetd (4.6+) and SDDM (4.0–4.5).
+  # Without either, lock, sudo and polkit still work and login stays off.
+  local backend
+  backend=$(login_backend)
+  if [[ $backend == greetd ]]; then
+    OMAFACE_LOGIN=greetd
+    if [[ -n $(greetd_autologin_user) ]]; then
+      echo "  note: greetd signs you in automatically at boot, so the login screen is skipped then."
+      echo "        omaFace login is set up anyway and works after signing out or if you turn autologin off."
+    fi
+  elif [[ $backend == sddm ]]; then
+    OMAFACE_LOGIN=sddm
     if [[ -n $(sddm_autologin_user) ]]; then
       echo "  note: SDDM signs you in automatically, so the login screen never shows."
       echo "        omaFace is set up for it anyway and works if you turn autologin off."
     fi
   else
-    echo "  note: SDDM is not your login manager; omaFace will not be offered at login"
+    OMAFACE_LOGIN=no
+    echo "  note: no supported login manager (Omarchy greetd or SDDM) found; omaFace will not be offered at login"
   fi
 }

@@ -9,7 +9,8 @@ url='https://github.com/L0adn9/omaface'
 license=('MIT' 'Apache-2.0')
 depends=('opencv' 'pam' 'polkit' 'systemd' 'systemd-libs' 'python' 'jq' 'glibc' 'gcc-libs')
 makedepends=('pkgconf')
-optdepends=('sddm: face unlock at the login screen'
+optdepends=('greetd: face unlock at the Omarchy 4.6+ login screen'
+            'sddm: face unlock at the Omarchy 4.0-4.5 login screen'
             'linux-enable-ir-emitter: switches on the IR light on laptops that keep it off')
 install=omaface.install
 # The face models are not redistributed in the repository; they come from

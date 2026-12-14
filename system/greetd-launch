@@ -1,0 +1,100 @@
+#!/bin/bash
+# ExecStart wrapper for greetd.service (installed via drop-in 50-omaface.conf).
+# Reads Omarchy's unmodified /etc/greetd/config.toml on every greetd startup,
+# writes /run/omaface/greetd.toml swapping only [default_session].command to
+# omaFace's safe dispatcher (with an inline stock fallback in case omaFace is
+# uninstalled while greetd is still running), and execs greetd. Any unexpected
+# config layout falls straight back to stock /usr/bin/greetd.
+
+set -euo pipefail
+
+LIB=@PREFIX@/lib/omaface
+SRC=/etc/greetd/config.toml
+OUT=/run/omaface/greetd.toml
+
+if python3 -I - "$SRC" "$OUT" "$LIB/greeter-launch" <<'PY'
+import os, re, shlex, sys, tempfile, tomllib
+
+src, out, launcher = sys.argv[1], sys.argv[2], sys.argv[3]
+stock_prefix = "/usr/share/omarchy/default/splash/greeter"
+
+with open(src, "rb") as f:
+    raw = f.read()
+text = raw.decode("utf-8")
+data = tomllib.loads(text)
+
+general = data.get("general") or {}
+default = data.get("default_session") or {}
+if general.get("service") != "omarchy-login":
+    sys.exit(1)
+if default.get("user") != "greeter":
+    sys.exit(1)
+
+cmd = default.get("command") or ""
+parts = shlex.split(cmd)
+if not parts or parts[0] != stock_prefix or len(parts) > 2:
+    sys.exit(1)
+
+user_arg = ""
+if len(parts) == 2:
+    user = parts[1]
+    if not re.match(r"^[a-z_][a-z0-9_-]*[$]?$", user):
+        sys.exit(1)
+    user_arg = " " + shlex.quote(user)
+
+# greetd runs [default_session].command as `sh -c "exec <command>"`. Wrap the
+# conditional in `/bin/sh -c ...` so `exec /bin/sh -c '...'` is valid POSIX sh
+# and still falls straight back to Omarchy's stock greeter if omaFace is
+# uninstalled while greetd is already running.
+inner = (
+    f"if [ -x {shlex.quote(launcher)} ]; then exec {shlex.quote(launcher)}{user_arg}; "
+    f"else exec {shlex.quote(stock_prefix)}{user_arg}; fi"
+)
+new_cmd = f"/bin/sh -c {shlex.quote(inner)}"
+
+def toml_escape(s):
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+# Rewrite only the command line inside [default_session], preserving every
+# other section, comment, and key (including [initial_session]) verbatim.
+out_lines = []
+section = None
+replaced = 0
+for line in text.splitlines(keepends=True):
+    stripped = line.strip()
+    if stripped.startswith("[") and not stripped.startswith("[["):
+        head = stripped.split("#", 1)[0].strip()
+        if head.startswith("[") and head.endswith("]"):
+            section = head[1:-1].strip()
+    elif section == "default_session" and re.match(r"^\s*command\s*=", line):
+        line = f'command = "{toml_escape(new_cmd)}"\n'
+        replaced += 1
+    out_lines.append(line)
+
+if replaced != 1:
+    sys.exit(1)
+
+rendered = "".join(out_lines)
+check = tomllib.loads(rendered)
+if check.get("default_session", {}).get("command") != new_cmd:
+    sys.exit(1)
+
+os.makedirs(os.path.dirname(out), mode=0o755, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".greetd.toml.", dir=os.path.dirname(out))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(rendered)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, out)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+then
+  exec /usr/bin/greetd -c "$OUT"
+fi
+
+exec /usr/bin/greetd
