@@ -89,12 +89,19 @@ Item {
       password.clear()
       ignoringPasswordChange = false
     }
+    password.failed = false
     if (Greetd.state === GreetdState.Inactive) {
       beginFaceSession()
     } else {
       authState = "cancellingForFace"
       promptReady = false
+      faceState = "scanning"
+      message = "look at the screen"
       Greetd.cancelSession()
+      // Let greetd's `{"type":"success"}` reply to cancel_session arrive while
+      // Quickshell is still Inactive; calling createSession synchronously inside
+      // onStateChanged lets Quickshell mistake the cancel reply for ReadyToLaunch.
+      cancelRestartTimer.restart()
     }
   }
 
@@ -125,19 +132,28 @@ Item {
       // PAM is exiting omaface-pam and moving to pam_unix; onAuthMessage will
       // send pendingPassword as soon as the prompt arrives.
       authState = "submitting"
+    } else if (authState === "cancellingForFace") {
+      // A cancel_session is already in flight; wait for cancelRestartTimer to
+      // finish settling before creating the password-only session.
+      authState = "cancellingForPassword"
+      cancelRestartTimer.restart()
     } else if (Greetd.state === GreetdState.Inactive) {
       authState = "submitting"
       Greetd.createSession(user)
     } else {
       authState = "cancellingForPassword"
       if (Greetd.state !== GreetdState.Inactive) Greetd.cancelSession()
+      cancelRestartTimer.restart()
     }
   }
 
   function refuse() {
+    cancelRestartTimer.stop()
     pendingPassword = ""
     promptReady = false
     disarmFace()
+    faceState = "idle"
+    message = ""
     password.failed = true
     phase = "password"
     authState = "idle"
@@ -224,7 +240,10 @@ Item {
     function onTextChanged() {
       if (root.ignoringPasswordChange || root.password.text === "" || root.authState === "launching") return
       if (root.authState === "cancellingForFace") {
+        cancelRestartTimer.stop()
         root.authState = "idle"
+        root.faceState = "idle"
+        root.message = ""
         return
       }
       if (root.authState === "scanning" || root.faceArmed) {
@@ -241,6 +260,7 @@ Item {
 
     function onAuthMessage(msg, error, responseRequired, echoResponse) {
       if (!responseRequired) return
+      if (root.authState === "cancellingForFace" || root.authState === "cancellingForPassword") return
       root.faceArmed = false
       root.activeConn = null
       if (root.authState === "submitting") {
@@ -283,6 +303,7 @@ Item {
     }
 
     function onAuthFailure(msg) {
+      if (root.authState === "cancellingForFace" || root.authState === "cancellingForPassword") return
       const wasSubmitting = root.authState === "submitting"
       root.pendingPassword = ""
       root.promptReady = false
@@ -301,6 +322,7 @@ Item {
 
     function onError(err) {
       console.warn("greetd:", err)
+      if (root.authState === "cancellingForFace" || root.authState === "cancellingForPassword") return
       const wasSubmitting = root.authState === "submitting"
       root.pendingPassword = ""
       root.promptReady = false
@@ -320,6 +342,17 @@ Item {
     function onStateChanged() {
       if (Greetd.state !== GreetdState.Inactive) return
       root.promptReady = false
+    }
+  }
+
+  Timer {
+    id: cancelRestartTimer
+    interval: 150
+    onTriggered: {
+      if (Greetd.state !== GreetdState.Inactive) {
+        restart()
+        return
+      }
       if (root.authState === "cancellingForFace") {
         root.beginFaceSession()
       } else if (root.authState === "cancellingForPassword") {
