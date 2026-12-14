@@ -98,9 +98,13 @@ Item {
       faceState = "scanning"
       message = "look at the screen"
       Greetd.cancelSession()
-      // Let greetd's `{"type":"success"}` reply to cancel_session arrive while
-      // Quickshell is still Inactive; calling createSession synchronously inside
-      // onStateChanged lets Quickshell mistake the cancel reply for ReadyToLaunch.
+      // Quickshell 0.3.2 (2b4501a, shipped on Omarchy 4.6.1) does not yet track
+      // mCancelledResponses: cancelSession() sets state=Inactive synchronously
+      // and later swallows greetd's `{"type":"success"}` reply silently without
+      // emitting a QML signal (or mistakes it for ReadyToLaunch if createSession
+      // was called immediately). Wait briefly so the cancel reply lands while
+      // Quickshell is still Inactive; harmless once Quickshell updates past
+      // the mCancelledResponses fix.
       cancelRestartTimer.restart()
     }
   }
