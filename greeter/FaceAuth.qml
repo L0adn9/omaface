@@ -82,11 +82,16 @@ Item {
 
   function startFace() {
     if (!faceAvailable || !intentServer.active) return
-    if (authState === "scanning" || authState === "submitting" || authState === "launching") return
-    if (password.text !== "") return
+    if (authState === "scanning" || authState === "submitting" || authState === "launching"
+        || authState === "cancellingForFace" || authState === "cancellingForPassword") return
+    if (password.text !== "") {
+      ignoringPasswordChange = true
+      password.clear()
+      ignoringPasswordChange = false
+    }
     if (Greetd.state === GreetdState.Inactive) {
       beginFaceSession()
-    } else if (authState === "awaitingPassword") {
+    } else {
       authState = "cancellingForFace"
       promptReady = false
       Greetd.cancelSession()
@@ -218,6 +223,10 @@ Item {
     target: root.password
     function onTextChanged() {
       if (root.ignoringPasswordChange || root.password.text === "" || root.authState === "launching") return
+      if (root.authState === "cancellingForFace") {
+        root.authState = "idle"
+        return
+      }
       if (root.authState === "scanning" || root.faceArmed) {
         root.disarmFace()
         root.faceState = "idle"
