@@ -250,8 +250,9 @@ omaface uninstall           put everything back the way Omarchy had it
 * **No camera found**: `omaface cameras`. If your IR camera is listed but not
   picked: `omaface set device /dev/videoN`.
 * **"No face found" all the time with an IR camera**: `omaface emitter`. Many
-  Lenovo, Dell and HP laptops keep the IR light off until it is switched on
-  once: `omarchy pkg aur add linux-enable-ir-emitter`, then
+  Lenovo, Dell and HP laptops keep the IR light off until it is switched on.
+  omaFace does that itself on cameras with Microsoft's face authentication
+  control; for others: `omarchy pkg aur add linux-enable-ir-emitter`, then
   `sudo linux-enable-ir-emitter configure`.
 * **Recognized but never unlocks**: `omaface test` says why for every frame
   (eyes closed, looking away, head turned). Re-enrolling records where your
