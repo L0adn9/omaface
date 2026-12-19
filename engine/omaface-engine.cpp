@@ -18,6 +18,7 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/objdetect/face.hpp>
 
+#include <linux/usb/video.h>
 #include <linux/uvcvideo.h>
 #include <linux/videodev2.h>
 #include <systemd/sd-login.h>
@@ -351,6 +352,7 @@ class Camera {
       buffers_.push_back({p, buf.length});
       if (!xioctl(fd_, VIDIOC_QBUF, &buf)) { err = "camera queue failed"; return false; }
     }
+    if (ir_) lightOn(info.path);
     v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     if (!xioctl(fd_, VIDIOC_STREAMON, &type)) {
       err = errno == EBUSY ? "camera busy" : "camera stream failed";
@@ -479,6 +481,70 @@ class Camera {
   bool ir() const { return ir_; }
 
  private:
+  // Windows Hello cameras carry Microsoft's extension unit, whose face
+  // authentication control (selector 6) holds, per video interface, whether
+  // the IR light is off (1) or pulses every other frame (2). Some start with
+  // it off after every power-up, and report it off again after an idle USB
+  // suspend, so ask on every open. Cameras without the unit, or with the
+  // light already on, are left alone.
+  void lightOn(const std::string& path) {
+    const uint8_t kFaceAuth = 6, kOff = 1, kPulse = 2;
+    int unit = microsoftUnit(path);
+    if (unit < 0) return;
+    uint8_t len[2] = {};
+    if (!unitQuery(unit, kFaceAuth, UVC_GET_LEN, len, sizeof len)) return;
+    size_t size = len[0] | len[1] << 8;
+    if (size < 4 || size > 256) return;
+    std::vector<uint8_t> cur(size), max(size);
+    if (!unitQuery(unit, kFaceAuth, UVC_GET_CUR, cur.data(), size)) return;
+    if (!unitQuery(unit, kFaceAuth, UVC_GET_MAX, max.data(), size)) return;
+    // A count, then for each entry the interface and 16 bits of flags.
+    bool change = false;
+    for (size_t i = 0, at = 1; i < cur[0] && at + 3 <= size; i++, at += 3) {
+      if (cur[at] != max[at] || !(cur[at + 1] & kOff) || !(max[at + 1] & kPulse)) continue;
+      cur[at + 1] = kPulse;
+      cur[at + 2] = 0;
+      change = true;
+    }
+    if (change) unitQuery(unit, kFaceAuth, UVC_SET_CUR, cur.data(), size);
+  }
+
+  bool unitQuery(int unit, uint8_t selector, uint8_t query, uint8_t* data, size_t size) {
+    uvc_xu_control_query q{};
+    q.unit = unit;
+    q.selector = selector;
+    q.query = query;
+    q.size = size;
+    q.data = data;
+    return xioctl(fd_, UVCIOC_CTRL_QUERY, &q);
+  }
+
+  // The id of Microsoft's extension unit on this camera's own control
+  // interface, from its USB descriptors, or -1.
+  static int microsoftUnit(const std::string& path) {
+    static const uint8_t kGuid[16] = {0xdc, 0x95, 0x3f, 0x0f, 0x32, 0x26, 0x4e, 0x4c,
+                                      0x92, 0xc9, 0xa0, 0x47, 0x82, 0xf4, 0x3b, 0xc8};
+    const std::string dev = "/sys/class/video4linux/" + path.substr(path.rfind('/') + 1) + "/device/";
+    int want = -1;
+    std::ifstream(dev + "bInterfaceNumber") >> std::hex >> want;
+    std::ifstream in(dev + "../descriptors", std::ios::binary);
+    std::stringstream all;
+    all << in.rdbuf();
+    const std::string d = all.str();
+    int interface = -1;
+    for (size_t at = 0; at + 2 <= d.size();) {
+      size_t n = uint8_t(d[at]);
+      if (n < 2 || at + n > d.size()) break;
+      if (d[at + 1] == 0x04 && n >= 9) interface = uint8_t(d[at + 2]);
+      // CS_INTERFACE, VC_EXTENSION_UNIT: the unit id, then its GUID.
+      if (want >= 0 && interface == want && d[at + 1] == 0x24 && n >= 20 && d[at + 2] == 0x06 &&
+          !memcmp(d.data() + at + 4, kGuid, sizeof kGuid))
+        return uint8_t(d[at + 3]);
+      at += n;
+    }
+    return -1;
+  }
+
   // UVC 1.5 cameras, many IR modules among them, meter auto-exposure on a
   // region of interest. Left as it powers up, one metered a 1x1 spot in the
   // dark top-left corner and blew a face at arm's length out to white, with
