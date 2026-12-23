@@ -820,6 +820,12 @@ POLKIT_46 = _replace(
         "  readonly property bool dialogVisible: (polkitAgent.isActive && !dismissed) || driveDevice !== \"\"\n",
         "  readonly property bool dialogVisible: (polkitAgent.isActive && !dismissed) || driveDevice !== \"\" || faceClosing\n",
     ),
+    # The coding agent's icon is in Omarchy's agents plugin, which is not
+    # next to this copy of the dialog.
+    (
+        "    return Qt.resolvedUrl(\"../agents/assets/\" + currentAgent.mark + suffix)\n",
+        "    return \"file://\" + Quickshell.env(\"OMARCHY_PATH\") + \"/shell/plugins/agents/assets/\" + currentAgent.mark + suffix\n",
+    ),
 ]
 
 FILES_46 = [
