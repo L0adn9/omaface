@@ -852,6 +852,459 @@ POLKIT_46 = _replace(
     ),
 ]
 
+# On Omarchy 4.6 the dialog is a slim island that drops in from under the bar
+# at the top centre, instead of a card in the middle of a dimmed screen: the
+# face (or the agent's mark) on the left, who's asking and what it runs, and
+# under that the hint or the password field. It replaces the dialog's window
+# (everything from PanelWindow to the end of the file); the patches above that
+# touched it are left out.
+_PANEL_46 = "  PanelWindow {\n    id: panel\n"
+_IN_PANEL_46 = (
+    '        visible: root.fingerprintMode\n        text: "\\udb80',
+    "      Row {\n        id: cardRow\n",
+    "          } else if (event.key === Qt.Key_Return",
+    _JUSTIFICATION_46,
+    "      anchors.top: card.bottom\n",
+)
+
+_DROP_46 = """  // omaFace: the island drops in and goes back up. What it shows stays put
+  // until it is gone (exitHold), and through the check mark's hold, so it
+  // doesn't change shape on the way out: the reset waits for that.
+  property bool exitHold: false
+  property bool resetPending: false
+  property real drop: 0
+
+  onDialogVisibleChanged: {
+    if (dialogVisible) {
+      checkHold.stop()
+      dropOut.stop()
+      finishExit()
+      // The first prompt after the shell starts doesn't know yet whether a
+      // face is enrolled: wait for that answer (or a moment) so the island
+      // comes in with the right look instead of changing on the way.
+      if (facePamConfigured && !faceReady) dropHold.restart()
+      else dropIn.start()
+    } else {
+      dropHold.stop()
+      dropIn.stop()
+      exitHold = true
+      // Polkit only says the request ended; when the face is what got you
+      // in, the check mark draws before the island goes.
+      if (faceState === "success" && !dismissed) checkHold.restart()
+      else leave()
+    }
+  }
+
+  function leave() {
+    if (Style.duration(140) > 0) dropOut.start()
+    else finishExit()
+  }
+
+  function finishExit() {
+    if (!exitHold) return
+    exitHold = false
+    if (resetPending) {
+      resetPending = false
+      resetSnapshot()
+    }
+  }
+
+  Timer {
+    id: dropHold
+    interval: 350
+    onTriggered: dropIn.start()
+  }
+
+  Timer {
+    id: checkHold
+    // The glyph draws its check mark in about 470 ms; let it rest a beat.
+    interval: 700
+    onTriggered: root.leave()
+  }
+
+  NumberAnimation {
+    id: dropIn
+    target: root
+    property: "drop"
+    to: 1
+    duration: Style.duration(240)
+    easing.type: Easing.Bezier
+    easing.bezierCurve: Style.easeOut
+  }
+
+  NumberAnimation {
+    id: dropOut
+    target: root
+    property: "drop"
+    to: 0
+    duration: Style.duration(140)
+    easing.type: Easing.OutCubic
+    onFinished: root.finishExit()
+  }
+
+  function resetSnapshot() {
+    if (exitHold || faceClosing) {
+      resetPending = true
+      return
+    }
+"""
+
+_ISLAND_46 = r"""  PanelWindow {
+    id: panel
+    // Right-to-left languages read this window mirrored.
+    Binding { target: panel.contentItem; property: "LayoutMirroring.enabled"; value: Commons.I18n.rightToLeft }
+    Binding { target: panel.contentItem; property: "LayoutMirroring.childrenInherit"; value: true }
+
+    visible: root.dialogVisible || root.exitHold
+    anchors { top: true; bottom: true; left: true; right: true }
+    color: "transparent"
+    WlrLayershell.namespace: "omarchy-polkit"
+    WlrLayershell.layer: WlrLayer.Overlay
+    // On its way out it gives the keyboard straight back.
+    WlrLayershell.keyboardFocus: root.exitHold ? WlrKeyboardFocus.None : WlrKeyboardFocus.Exclusive
+    // Below the bar, so the island comes out from under it.
+    exclusionMode: ExclusionMode.Normal
+
+    HoverHandler {
+      onPointChanged: {
+        if (hovered && !root.cancelRevealed && pointerGate.moved(panel.contentItem, point.position)) {
+          root.cancelRevealed = true
+        }
+      }
+    }
+
+    MouseArea {
+      anchors.fill: parent
+      onClicked: {
+        root.cancelRevealed = true
+        root.refocus()
+      }
+    }
+
+    BorderSurface {
+      id: card
+      readonly property bool faceCard: root.fingerprintMode && root.faceConfigured
+      readonly property bool sensorCard: root.fingerprintMode && !root.faceConfigured
+      readonly property bool fieldShown: !root.fingerprintMode
+      readonly property bool hintShown: faceCard && (root.faceState === "choose" || root.faceState === "scanning")
+      readonly property string chooseHint: "Enter or click for omaFace  ·  type for password"
+      readonly property real pad: Style.space(14)
+      readonly property real markSize: Style.space(36)
+      readonly property real gap: Style.space(14)
+      readonly property real cancelRoom: Math.ceil(cancelText.implicitWidth) + Style.space(14)
+      readonly property real textWidth: Math.max(labelMetrics.advanceWidth, programMetrics.advanceWidth,
+        faceCard ? hintMetrics.advanceWidth : 0)
+
+      width: Math.round(Math.min(panel.width - Style.gapsOut * 2, Style.space(540),
+        Math.max(Style.space(340), textWidth + markSize + gap + cancelRoom + pad * 2)))
+      height: Math.round(lines.implicitHeight + pad * 2)
+      // Softly rounded, not a pill; a theme with rounder corners keeps them.
+      radius: Math.min(Math.max(root.cornerRadius, Style.space(8)), Style.space(14))
+      anchors.horizontalCenter: parent.horizontalCenter
+      anchors.horizontalCenterOffset: root.shakeOffset
+      anchors.top: parent.top
+      anchors.topMargin: Style.gapsOut - (1 - root.drop) * (height + Style.gapsOut)
+      opacity: root.drop
+      scale: 0.96 + 0.04 * root.drop
+      transformOrigin: Item.Top
+      color: root.background
+      borderSpec: root.borderSpec
+
+      // Face to password and back, or a longer line arriving: it reshapes
+      // instead of jumping.
+      Behavior on width {
+        enabled: root.drop > 0
+        NumberAnimation { duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+      }
+      Behavior on height {
+        enabled: root.drop > 0
+        NumberAnimation { duration: Style.duration(200); easing.type: Easing.Bezier; easing.bezierCurve: Style.easeOut }
+      }
+
+      TextMetrics { id: labelMetrics; font: justificationText.font; text: justificationText.text }
+      TextMetrics { id: programMetrics; font: programText.font; text: programText.text }
+      TextMetrics { id: hintMetrics; font: hintText.font; text: card.chooseHint }
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: card.faceCard && root.faceState === "choose" ? Qt.PointingHandCursor : Qt.ArrowCursor
+        onClicked: {
+          if (card.faceCard && root.faceState === "choose") root.chooseFace("face")
+          else root.refocus()
+        }
+      }
+
+      Item {
+        id: keyCatcher
+        anchors.fill: parent
+        focus: true
+
+        Keys.priority: Keys.BeforeItem
+        Keys.onPressed: function(event) {
+          if (event.key === Qt.Key_Escape) {
+            root.cancelRequest()
+            event.accepted = true
+          } else if (root.faceState === "choose" && (event.key === Qt.Key_Return || event.key === Qt.Key_Enter)) {
+            root.chooseFace("face")
+            event.accepted = true
+          } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+            if (root.responseRequired) root.submitResponse()
+            event.accepted = true
+          } else if (root.fingerprintMode && root.faceConfigured && !root.responseRequired && root.takeTyping(event)) {
+            event.accepted = true
+          }
+        }
+      }
+
+      // The face while omaFace is on offer, the sensor for a fingerprint, and
+      // the agent's mark (or the padlock) by the password field.
+      Item {
+        id: mark
+        anchors.left: parent.left
+        anchors.leftMargin: card.pad
+        anchors.verticalCenter: parent.verticalCenter
+        width: card.markSize
+        height: width
+
+        FaceGlyph {
+          anchors.fill: parent
+          opacity: card.faceCard ? 1 : 0
+          visible: opacity > 0
+          mode: root.faceState
+          color: root.foreground
+          successColor: root.accent
+          errorColor: Commons.Color.polkit.textError
+          Behavior on opacity { enabled: root.drop > 0; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+        }
+
+        OpticalGlyph {
+          anchors.fill: parent
+          opacity: card.sensorCard ? 1 : 0
+          visible: opacity > 0
+          text: "󰈷"
+          fontFamily: root.fontFamily
+          fontSize: Math.round(card.markSize * 0.85)
+          color: root.errorFlash ? Commons.Color.polkit.textError : root.accent
+          Behavior on opacity { enabled: root.drop > 0; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+        }
+
+        Item {
+          anchors.fill: parent
+          opacity: card.fieldShown ? 1 : 0
+          visible: opacity > 0
+          Behavior on opacity { enabled: root.drop > 0; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+
+          Image {
+            id: agentMark
+            anchors.centerIn: parent
+            width: Style.font.iconLarge
+            height: width
+            source: root.agentMarkSource
+            sourceSize.width: width * 2
+            sourceSize.height: height * 2
+            fillMode: Image.PreserveAspectFit
+            visible: status === Image.Ready
+          }
+
+          Text {
+            anchors.fill: parent
+            visible: !agentMark.visible && !root.requesterPending
+            text: ""
+            color: root.errorFlash ? Commons.Color.polkit.textError : root.accent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.iconLarge
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+          }
+        }
+      }
+
+      Item {
+        anchors.fill: parent
+        clip: true
+
+        Column {
+          id: lines
+          anchors.top: parent.top
+          anchors.topMargin: card.pad
+          anchors.left: parent.left
+          anchors.leftMargin: card.pad + card.markSize + card.gap
+          anchors.right: parent.right
+          anchors.rightMargin: card.pad + card.cancelRoom
+          spacing: Style.space(2)
+
+          Text {
+            id: justificationText
+            width: parent.width
+            textFormat: Text.PlainText
+            maximumLineCount: 1
+            elide: Text.ElideRight
+            text: root.authorizationLabel(root.currentMessage)
+            // Waits for the agent with the mark when its line names it,
+            // unless a label is already known.
+            opacity: !root.requesterPending || PolkitModel.singleLine(root.currentLabel) !== "" ? 1 : 0
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+            Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+          }
+
+          Text {
+            id: programText
+            width: parent.width
+            visible: text !== ""
+            textFormat: Text.PlainText
+            maximumLineCount: 1
+            elide: Text.ElideMiddle
+            text: root.labelProgram
+            color: root.foreground
+            opacity: 0.55
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          // The hint and the password field share the last line, one fading
+          // into the other while the island reshapes around them.
+          Item {
+            width: parent.width
+            height: card.fieldShown ? field.height + Style.space(6)
+              : card.faceCard ? Math.ceil(hintText.implicitHeight) + Style.space(4) : 0
+
+            Text {
+              id: hintText
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.bottom: parent.bottom
+              textFormat: Text.PlainText
+              maximumLineCount: 1
+              elide: Text.ElideRight
+              text: root.faceState === "choose" ? card.chooseHint
+                : root.faceLive === "turn-left" ? "←  Turn your head left"
+                : root.faceLive === "turn-right" ? "Turn your head right  →"
+                : root.faceLive === "turn-back" ? "Face the camera again"
+                : "Look at the screen"
+              color: root.foreground
+              opacity: card.hintShown ? 0.7 : 0
+              visible: opacity > 0
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              Behavior on opacity { enabled: root.drop > 0; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+            }
+
+            Rectangle {
+              id: field
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.bottom: parent.bottom
+              height: Style.space(34)
+              radius: Math.min(Math.max(root.cornerRadius - Style.space(3), Style.space(5)), Style.space(10))
+              color: Qt.tint(root.background, Util.alpha(root.foreground, 0.06))
+              border.width: Math.max(1, Style.space(1))
+              border.color: root.errorFlash ? Commons.Color.polkit.textError
+                : Util.alpha(root.foreground, passwordInput.activeFocus ? 0.32 : 0.14)
+              opacity: card.fieldShown ? 1 : 0
+              // Shown at once when it's wanted, so it can take the focus.
+              visible: card.fieldShown || opacity > 0
+              Behavior on opacity { enabled: root.drop > 0; NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+              Behavior on border.color { ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+
+              TextInput {
+                id: passwordInput
+                anchors.fill: parent
+                anchors.leftMargin: Style.space(12)
+                anchors.rightMargin: Style.space(12)
+                verticalAlignment: TextInput.AlignVCenter
+                activeFocusOnPress: true
+                selectByMouse: true
+                clip: true
+                selectionColor: Util.alpha(root.accent, 0.45)
+                selectedTextColor: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                echoMode: root.responseVisible ? TextInput.Normal : TextInput.Password
+                passwordCharacter: "•"
+                color: root.errorFlash ? Commons.Color.polkit.textError : root.foreground
+                cursorVisible: activeFocus && !root.submitted && !root.errorFlash
+                readOnly: root.submitted || root.errorFlash
+                enabled: root.dialogVisible
+                onAccepted: root.submitResponse()
+                onTextEdited: root.hideCancel()
+                Keys.onPressed: function(event) {
+                  if (event.key === Qt.Key_Escape) {
+                    root.cancelRequest()
+                    event.accepted = true
+                  }
+                }
+
+                HoverHandler {
+                  enabled: !passwordInput.readOnly
+                  cursorShape: Qt.IBeamCursor
+                }
+              }
+
+              Text {
+                anchors.left: passwordInput.left
+                anchors.leftMargin: Style.space(4)
+                anchors.right: passwordInput.right
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                visible: passwordInput.text.length === 0
+                text: root.errorFlash ? I18n.t("polkit.wrong") : (root.submitted ? I18n.t("polkit.checking") : I18n.t("polkit.enterPassword"))
+                color: root.errorFlash ? Commons.Color.polkit.textError : root.foreground
+                opacity: root.errorFlash ? 1 : 0.4
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                elide: Text.ElideRight
+              }
+            }
+          }
+        }
+      }
+
+      // Cancel waits at the end of the first line until the pointer moves.
+      Text {
+        id: cancelText
+        anchors.right: parent.right
+        anchors.rightMargin: card.pad
+        y: card.pad + Math.round((justificationText.height - height) / 2)
+        textFormat: Text.PlainText
+        text: I18n.t("common.cancel")
+        color: root.foreground
+        opacity: root.cancelRevealed ? (cancelMouse.containsMouse ? 1 : 0.6) : 0
+        visible: opacity > 0
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        Behavior on opacity { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
+
+        MouseArea {
+          id: cancelMouse
+          anchors.fill: parent
+          anchors.margins: -Style.space(6)
+          enabled: root.cancelRevealed
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.cancelRequest()
+        }
+      }
+    }
+  }
+}
+"""
+
+POLKIT_46 = [p for p in POLKIT_46 if not p[0].startswith(_IN_PANEL_46)] + [
+    (
+        "!laptopClosed && dialogVisible && !responseRequired",
+        "!laptopClosed && (dialogVisible || exitHold) && !responseRequired",
+    ),
+    ("  function resetSnapshot() {\n", _DROP_46),
+    (
+        "    onExited: root.faceReady = String(faceReadyOut.text || \"\").trim() === \"yes\"\n",
+        "    onExited: {\n      root.faceReady = String(faceReadyOut.text || \"\").trim() === \"yes\"\n"
+        "      if (dropHold.running) {\n        dropHold.stop()\n        dropIn.start()\n      }\n    }\n",
+    ),
+    (_PANEL_46, None, _ISLAND_46),
+]
+
 FILES_46 = [
     ("lock/Service.qml", "Service.qml", LOCK_SERVICE_46),
     ("lock/LockView.qml", "LockView.qml", LOCK_VIEW),

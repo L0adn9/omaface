@@ -47,13 +47,19 @@ def patch_files(files):
             problems.append(f"{upstream_rel}: cannot read upstream ({e.strerror})")
             continue
         hashes[upstream_rel] = sha256(path)
-        for i, (old, new) in enumerate(file_patches, 1):
+        for i, patch in enumerate(file_patches, 1):
+            old, new = patch[0], patch[-1]
             count = text.count(old)
             if count != 1:
                 first = old.strip().splitlines()[0][:70]
                 problems.append(f"{upstream_rel} patch {i}: anchor found {count}x: {first!r}")
                 continue
-            text = text.replace(old, new)
+            if len(patch) == 3:
+                # (start, None, new): everything from the anchor to the end
+                # of the file is replaced.
+                text = text[: text.index(old)] + new
+            else:
+                text = text.replace(old, new)
         built[target] = text
     return problems, built, hashes
 
