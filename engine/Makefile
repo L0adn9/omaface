@@ -12,8 +12,9 @@ OPENCV_CFLAGS := $(shell pkg-config --cflags $(OPENCV_PC))
 OPENCV_LIBS = -lopencv_objdetect -lopencv_dnn -lopencv_imgcodecs -lopencv_imgproc -lopencv_core -lsystemd
 # Cameras only libcamera can read, when libcamera is installed (see
 # libcamera-source.h); without it the engine is built as before.
-LIBCAMERA := $(shell pkg-config --exists libcamera && echo yes)
-ifeq ($(LIBCAMERA),yes)
+# LIBCAMERA=0 builds without it even when it is installed.
+LIBCAMERA ?= $(shell pkg-config --exists libcamera && echo 1 || echo 0)
+ifeq ($(LIBCAMERA),1)
 LIBCAMERA_CFLAGS := -DOMAFACE_LIBCAMERA $(shell pkg-config --cflags libcamera)
 LIBCAMERA_LIBS := $(shell pkg-config --libs libcamera)
 endif
