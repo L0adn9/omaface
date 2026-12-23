@@ -8,9 +8,10 @@ prompts. Your password keeps working everywhere, always.
   <img src="docs/demo.gif" alt="omaFace in use: the lock screen opens when you look at it, sudo asks first and then recognizes you, and changing an omaFace setting brings up the system prompt, which accepts your face too" width="720">
 </p>
 
-It looks and moves like the rest of Omarchy: the lock screen and polkit dialog
-are Omarchy's own, with a mark made of square pixels that scans, turns into a
-check when it knows you, and shakes when it does not.
+It looks and moves like the rest of Omarchy: the lock screen is Omarchy's own,
+system prompts drop in from under the bar as a slim card in your theme's
+colours (Omarchy 4.6; centred on older versions), and a mark made of square
+pixels scans, turns into a check when it knows you, and shakes when it does not.
 
 <p align="center">
   <img src="docs/omaface-mark.gif" alt="The omaFace mark: idle, scanning, a pixel check mark on success, a shake on failure" width="200">
@@ -57,11 +58,11 @@ choose **Set up omaFace**.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/system-prompt.png" alt="The system prompt for changing omaFace settings, offering omaFace: Enter or click for omaFace, type for password"></td>
+    <td width="50%"><img src="docs/system-prompt.png" alt="The system prompt for changing omaFace settings, a slim card under the bar: Enter or click for omaFace, type for password"></td>
     <td width="50%"><img src="docs/sudo.png" alt="sudo in a terminal: Enter to use your face, Esc or any other key for your password"></td>
   </tr>
   <tr>
-    <td><sub>System prompts wait for you: click or Enter for omaFace, or just type the password.</sub></td>
+    <td><sub>System prompts drop in from under the bar and wait for you: click or Enter for omaFace, or just type the password.</sub></td>
     <td><sub><code>sudo</code> asks the same way in the terminal. The camera stays off until you choose.</sub></td>
   </tr>
   <tr>
