@@ -1,3 +1,4 @@
 engine/omaface-engine
 engine/omaface-pam
 __pycache__/
+engine/omaface-libcamera.so

@@ -41,6 +41,8 @@ fi
 
 echo "  service"
 systemd-tmpfiles --create omaface.conf
+# Media devices for the service only if the camera is read through libcamera.
+"$LIB/camera-access"
 systemctl daemon-reload
 systemctl enable --now omaface.socket >/dev/null
 

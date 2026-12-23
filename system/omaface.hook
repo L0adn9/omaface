@@ -1,10 +1,13 @@
 [Trigger]
 Operation = Install
 Operation = Upgrade
+# Taking libcamera away: rebuilt without it, so the engine still starts.
+Operation = Remove
 Type = Package
 Target = opencv
+Target = libcamera
 
 [Action]
-Description = Rebuilding the omaFace engine against the new OpenCV...
+Description = Rebuilding the omaFace engine against the new OpenCV or libcamera...
 When = PostTransaction
 Exec = @PREFIX@/lib/omaface/rebuild

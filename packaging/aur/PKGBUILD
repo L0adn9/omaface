@@ -7,10 +7,11 @@ pkgdesc='Face unlock for Omarchy: lock screen, login, sudo and polkit, with an I
 arch=('x86_64')
 url='https://github.com/L0adn9/omaface'
 license=('MIT' 'Apache-2.0')
-depends=('opencv' 'libcamera' 'pam' 'polkit' 'systemd' 'systemd-libs' 'python' 'jq' 'glibc' 'gcc-libs')
-makedepends=('pkgconf' 'libcamera')
+depends=('opencv' 'pam' 'polkit' 'systemd' 'systemd-libs' 'python' 'jq' 'glibc' 'gcc-libs')
+makedepends=('pkgconf')
 optdepends=('sddm: face unlock at the login screen'
-            'libcamera-ipa: picture tuning for cameras read through libcamera (Surface Pro 4-6, Surface Book and Go)'
+            'libcamera: cameras only libcamera can read (Surface Pro 4-6, Surface Book and Go); install it before building, rebuild after it updates'
+            'libcamera-ipa: picture tuning for cameras read through libcamera'
             'linux-enable-ir-emitter: switches on the IR light on laptops that keep it off')
 install=omaface.install
 # The face models are not redistributed in the repository; they come from

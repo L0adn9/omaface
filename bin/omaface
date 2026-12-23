@@ -353,6 +353,8 @@ cmd_set() {
   as_root set "$@"
   conf_set "$key" "$value"
   echo "$key=$value"
+  # Another camera may now be used: the service's device access follows it.
+  if [[ $key == device || $key == rgb_fallback ]]; then "$LIB/camera-access"; fi
 }
 
 # Self-check through the real socket. Never authenticates anything: the
@@ -595,10 +597,15 @@ cmd_doctor() {
   user=$(id -un)
 
   if [[ -x $LIB/omaface-engine && -x $LIB/omaface-pam ]]; then ok "binaries installed"; else bad "binaries missing in $LIB ($(reinstall_hint))"; fi
-  # After an OpenCV upgrade: a git install rebuilds itself, the package
-  # needs rebuilding like any AUR package.
+  # After an OpenCV or libcamera upgrade: a git install rebuilds itself,
+  # the package needs rebuilding like any AUR package.
   local rebuild="sudo $LIB/rebuild"
-  packaged && rebuild="rebuild the omaface package against the new OpenCV"
+  packaged && rebuild="rebuild the omaface package against the new libraries"
+  # The libcamera add-on is only loaded when no camera is found the usual
+  # way; if it no longer loads, only those cameras are gone.
+  if [[ -f $LIB/omaface-libcamera.so ]] && "$LIB/omaface-engine" cameras 2>&1 >/dev/null | grep -q "add-on"; then
+    warn "libcamera add-on does not load (libcamera changed): $rebuild"
+  fi
   if ldd "$LIB/omaface-engine" 2>/dev/null | grep -q 'not found'; then
     bad "engine cannot find its OpenCV libraries: $rebuild"
   elif "$LIB/omaface-engine" selftest >/dev/null 2>&1; then
@@ -622,6 +629,15 @@ cmd_doctor() {
     if [[ $(cut -f5 <<<"$cam") == webcam && $(conf_get device auto) != auto ]] &&
       "$LIB/omaface-engine" cameras 2>/dev/null | grep -q "IR candidate"; then
       warn "the webcam is chosen with device=, but this laptop has an IR camera (stronger): omaface set device auto"
+    fi
+    # The service reaches libcamera's media devices only through a drop-in
+    # that follows the camera (camera-access).
+    if [[ -x $LIB/camera-access ]] && ! "$LIB/camera-access" check; then
+      if [[ $(cut -f1 <<<"$cam") == libcamera:* ]]; then
+        bad "the service cannot reach this libcamera camera yet: omaface setup"
+      else
+        warn "the service still may reach libcamera media devices it no longer needs: omaface setup"
+      fi
     fi
   else
     bad "no IR camera found (omaface cameras lists what is there)"
@@ -759,7 +775,7 @@ cmd_setup() {
   if ! cam=$("$LIB/omaface-engine" probe 2>/dev/null) && ! cam=$("$LIB/omaface-engine" probe webcam 2>/dev/null); then
     echo "  Cameras on this machine:" >&2
     "$LIB/omaface-engine" cameras 2>/dev/null | sed 's/^/    /' >&2 || true
-    ldd "$LIB/omaface-engine" 2>/dev/null | grep -q libcamera ||
+    [[ -f $LIB/omaface-libcamera.so ]] ||
       echo "  (Cameras that only libcamera can read, like the Surface Pro 4-6 ones, need omaFace built with libcamera installed.)" >&2
     die "no camera found. If yours is listed above but not picked: omaface set device /dev/videoN (or libcamera:front), then omaface setup"
   fi

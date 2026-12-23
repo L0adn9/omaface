@@ -1589,7 +1589,7 @@ int probe(bool webcam) {
   CameraInfo info;
   if (!findCamera(cfg, info)) { printf("none\n"); return 1; }
   printf("%s\t%s\t%ux%u\t%s\t%s\n", info.path.c_str(), info.card.c_str(), info.width, info.height,
-         fourccName(info.fourcc).c_str(), info.ir ? "ir" : "webcam");
+         info.libcamera ? "libcamera" : fourccName(info.fourcc).c_str(), info.ir ? "ir" : "webcam");
   return 0;
 }
 
@@ -1622,6 +1622,18 @@ int listCameras() {
                         : inspectDevice(path, info) ? "IR candidate"
                         : "colour camera, not used";
     printf("%s\t%s\t%s\t%s\n", path.c_str(), reinterpret_cast<const char*>(cap.card), formats.c_str(), verdict.c_str());
+    shown++;
+  }
+  // The cameras libcamera reads (in a build with it), named as device= takes them.
+  for (const LibcameraInfo& c : libcameraCameras()) {
+    std::string name = c.ir ? "libcamera:ir" : c.where == "unknown" ? "libcamera" : "libcamera:" + c.where;
+    std::string verdict = have && chosen.libcamera && chosen.path == "libcamera:" + c.id ? "used by omaFace"
+                        : !c.usable ? "no picture format omaFace reads"
+                        : c.where == "back" && !c.ir ? "back camera, only by hand (device=libcamera:back)"
+                        : have && !chosen.libcamera ? "not needed, a camera above is used"
+                        : c.ir ? "IR candidate (libcamera)"
+                        : "colour camera (libcamera)";
+    printf("%s\t%s (%s)\t%s\t%s\n", name.c_str(), c.name.c_str(), c.id.c_str(), c.formats.c_str(), verdict.c_str());
     shown++;
   }
   if (!shown) printf("no cameras\n");

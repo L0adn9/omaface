@@ -160,43 +160,41 @@ does not know); it is off by default because it is slower than typing. The
 switch **Webcam fallback** turns webcam mode off; an IR camera, when there is
 one, is always used instead.
 
-### Webcams that only work through libcamera
+### Cameras only libcamera can read (Surface Pro 4-6, Surface Book and Go)
 
-Some cameras, like the color webcam on the Snapdragon Lenovo Yoga Slim 7x,
-only show up through libcamera's V4L2 adapter (`libcamerify`). omaFace can
-read their XR24 pictures and treats them as a regular webcam, with the same
-checks. To see if yours is found, from the omaface folder:
+Some laptops have raw sensors behind an image processor (Intel IPU3 on the
+Surface Pro 4, 2017 and 6, Surface Book and Surface Go) instead of a USB
+webcam: their `/dev/video` nodes only carry raw data. When omaFace is built
+with libcamera installed (`sudo pacman -S libcamera libcamera-ipa`, then
+`./install.sh` or rebuild the package), it reads these cameras through
+libcamera, installed service included. It looks there last:
 
-```sh
-make -C engine
-libcamerify ./engine/omaface-engine probe webcam
-```
+1. an IR camera, the usual way
+2. a regular webcam, the usual way
+3. through libcamera: an IR camera first, then the front camera
 
-It should say `XR24` and `webcam`. **This does not work in the installed
-service yet**: the scanner would also have to run through `libcamerify` and be
-allowed to reach the camera's media devices, which omaFace does not set up.
-Their infrared sensor is not supported.
-
-### Cameras behind an ISP (Surface Pro 4-6, Surface Book, Surface Go)
-
-Some laptops have raw MIPI sensors behind an image processor (Intel IPU3 on
-the Surface Pro 4, 2017 and 6, Surface Book and Surface Go) instead of a USB
-webcam: their `/dev/video` nodes only carry raw Bayer data. When omaFace is
-built with libcamera installed (`pacman -S libcamera libcamera-ipa`; the
-package always is), it reads these cameras through libcamera directly,
-installed service included, and uses the **front** camera as the webcam,
-turned upright if the sensor sits upside down. A back camera is never picked
-on its own; `omaface set device libcamera:back` (or `libcamera:front`,
-`libcamera:external`) chooses one by hand. `omaface cameras` lists them:
+A back camera is never picked on its own. `omaface set device libcamera:back`
+(or `libcamera:front`, `libcamera:external`, `libcamera:ir`) chooses one by
+hand, and `omaface set device auto` goes back. A camera read through
+libcamera gets the same checks as any other of its kind: a colour one the
+webcam checks, an IR one the IR checks. The service only gets access to the
+extra devices libcamera needs on a laptop that uses such a camera.
+`omaface cameras` lists them:
 
 ```text
-libcamera:front  ov5693 front camera (\_SB_.PCI0.I2C2.CAMF)  libcamera  used by omaFace
-libcamera:back   ov8865 back camera (\_SB_.PCI0.I2C3.CAMR)   libcamera  back camera, not used
+libcamera:front  ov5693 front camera (\_SB_.PCI0.I2C2.CAMF)  NV12  used by omaFace
+libcamera:back   ov8865 back camera (\_SB_.PCI0.I2C3.CAMR)   NV12  back camera, only by hand (device=libcamera:back)
 ```
 
 The IR sensor on these Surfaces (ov7251) is not exposed by libcamera, so
 they run in webcam mode. If `cam -c 2 -C 30` (libcamera-tools) gives only
 black frames from the front camera, that is the kernel driver, not omaFace.
+Thanks to Umer Nazir for finding the way and testing it on a Surface Pro.
+
+The color webcam on the Snapdragon Lenovo Yoga Slim 7x shows up through
+libcamera too, so this should read it, but that is not tested on the Yoga
+yet. Run under `libcamerify`, omaFace leaves libcamera to it and reads the
+camera's XR24 pictures through V4L2 instead.
 
 ## How it works
 
@@ -307,10 +305,11 @@ say, which is what it takes to make omaFace work on more laptops.
 
 ## Updates
 
-* **OpenCV upgrade**: the git install has a pacman hook that rebuilds the
-  engine and swaps it in only after it passes a self-test. The package is
-  rebuilt like any AUR package; until then omaFace steps aside and the
-  password works, and `omaface doctor` says so.
+* **OpenCV or libcamera upgrade**: the git install has a pacman hook that
+  rebuilds the engine and swaps it in only after it passes a self-test. The
+  package is rebuilt like any AUR package; until then omaFace steps aside and
+  the password works, and `omaface doctor` says so. libcamera is only an
+  add-on: when it is out of date, only the cameras read through it are gone.
 * **Omarchy update**: a post-update hook runs `omaface doctor --after-update`.
   If Omarchy changed its lock screen or polkit dialog, the plugin is rebuilt
   from the new files; if that cannot be done cleanly, the working copy stays.
@@ -334,7 +333,7 @@ The package installs under `/usr`, the git install under `/usr/local`
 | `<prefix>/share/omaface/` | models (checksummed), plugin sources and build tool, default settings |
 | `/usr/share/sddm/themes/omaface/` | the login theme |
 | `omaface.socket`, `omaface@.service` | the scanner |
-| `/usr/local/src/omaface/`, `/etc/pacman.d/hooks/omaface.hook` | git only: rebuilds the engine when OpenCV upgrades |
+| `/usr/local/src/omaface/`, `/etc/pacman.d/hooks/omaface.hook` | git only: rebuilds the engine when OpenCV or libcamera upgrades |
 
 `omaface setup` adds:
 

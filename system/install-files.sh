@@ -29,9 +29,16 @@ fill() {
 echo "  binaries and command"
 install -Dm0755 "$BUILD/omaface-engine" "$LIB/omaface-engine"
 install -Dm0755 "$BUILD/omaface-pam" "$LIB/omaface-pam"
+# The libcamera add-on, when the engine was built with libcamera installed.
+if [[ -f $BUILD/omaface-libcamera.so ]]; then
+  install -Dm0755 "$BUILD/omaface-libcamera.so" "$LIB/omaface-libcamera.so"
+else
+  rm -f "$LIB/omaface-libcamera.so"
+fi
 fill 0755 "$REPO/bin/omaface" "$DEST$PREFIX/bin/omaface"
 fill 0755 "$REPO/system/setup-root.sh" "$LIB/setup-root"
 fill 0755 "$REPO/system/teardown-root.sh" "$LIB/teardown"
+fill 0755 "$REPO/system/camera-access.sh" "$LIB/camera-access"
 install -Dm0755 "$REPO/system/migrate-config.sh" "$LIB/migrate-config"
 install -Dm0644 "$REPO/system/pam.sh" "$LIB/pam.sh"
 

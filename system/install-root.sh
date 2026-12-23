@@ -40,11 +40,11 @@ rm -f "$PREFIX/share/omaface/sddm-upstream.sha256"
 
 # A package would be rebuilt by its manager when OpenCV changes; a git
 # install rebuilds itself from these sources through a pacman hook.
-echo "  OpenCV rebuild hook"
+echo "  OpenCV and libcamera rebuild hook"
 rm -rf "$SRC/engine"
 install -d -m0755 "$SRC/engine" /etc/pacman.d/hooks
 install -m0644 "$REPO/engine/omaface-engine.cpp" "$REPO/engine/omaface-pam.c" "$REPO/engine/Makefile" \
-  "$REPO/engine/libcamera-source.cpp" "$REPO/engine/libcamera-source.h" "$SRC/engine/"
+  "$REPO/engine/libcamera-source.cpp" "$REPO/engine/libcamera-source.h" "$REPO/engine/libcamera-addon.cpp" "$SRC/engine/"
 install -d -m0755 "$SRC/engine/core/include/omaface" "$SRC/engine/core/src"
 install -m0644 "$REPO/engine/core/include/omaface/core.hpp" "$SRC/engine/core/include/omaface/"
 install -m0644 "$REPO"/engine/core/src/*.cpp "$SRC/engine/core/src/"

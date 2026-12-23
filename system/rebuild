@@ -1,5 +1,6 @@
 #!/bin/bash
-# Rebuild the omaFace engine after an OpenCV upgrade (pacman hook). A new
+# Rebuild the omaFace engine after an OpenCV or libcamera upgrade (pacman
+# hook): libcamera changes its library version with almost every release. A new
 # binary only replaces the old one after it passes the self-test; if anything
 # fails, omaFace quietly falls back to the password until this is re-run.
 
@@ -9,7 +10,8 @@ LIB=@PREFIX@/lib/omaface
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -a "$SRC/." "$tmp/"
-if ! make -C "$tmp" -s omaface-engine >"$tmp/build.log" 2>&1; then
+# The libcamera add-on too, when libcamera is installed now.
+if ! make -C "$tmp" -s omaface-engine addon >"$tmp/build.log" 2>&1; then
   install -m0644 "$tmp/build.log" /var/log/omaface-rebuild.log
   echo "omaface: engine rebuild failed (see /var/log/omaface-rebuild.log); passwords still work everywhere."
   exit 0
@@ -18,7 +20,16 @@ if ! OPENCV_LOG_LEVEL=ERROR "$tmp/omaface-engine" selftest >/dev/null 2>&1; then
   echo "omaface: rebuilt engine failed its self-test; kept the previous one. Passwords still work."
   exit 0
 fi
+# The add-on first: the engine checks that it was built with it.
+if [[ -f $tmp/omaface-libcamera.so ]]; then
+  install -m0755 -o root -g root "$tmp/omaface-libcamera.so" "$LIB/omaface-libcamera.so.new"
+  mv -f "$LIB/omaface-libcamera.so.new" "$LIB/omaface-libcamera.so"
+else
+  rm -f "$LIB/omaface-libcamera.so"
+fi
 install -m0755 -o root -g root "$tmp/omaface-engine" "$LIB/omaface-engine.new"
 mv -f "$LIB/omaface-engine.new" "$LIB/omaface-engine"
 rm -f /var/log/omaface-rebuild.log
-echo "omaface: engine rebuilt for opencv $(pacman -Q opencv 2>/dev/null | cut -d' ' -f2)"
+# With libcamera just installed or removed, the camera may have changed.
+[[ -x $LIB/camera-access ]] && "$LIB/camera-access" >/dev/null 2>&1 || true
+echo "omaface: engine rebuilt for opencv $(pacman -Q opencv 2>/dev/null | cut -d' ' -f2)$(pacman -Q libcamera >/dev/null 2>&1 && echo ", libcamera $(pacman -Q libcamera | cut -d' ' -f2)")"
