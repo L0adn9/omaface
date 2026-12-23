@@ -633,10 +633,10 @@ cmd_doctor() {
     # The service reaches libcamera's media devices only through a drop-in
     # that follows the camera (camera-access).
     if [[ -x $LIB/camera-access ]] && ! "$LIB/camera-access" check; then
-      if [[ $(cut -f1 <<<"$cam") == libcamera:* ]]; then
-        bad "the service cannot reach this libcamera camera yet: omaface setup"
+      if [[ $(cut -f6 <<<"$cam") != v4l2 ]]; then
+        bad "the service cannot reach this camera's media devices yet: omaface setup"
       else
-        warn "the service still may reach libcamera media devices it no longer needs: omaface setup"
+        warn "the service still may reach media devices it no longer needs: omaface setup"
       fi
     fi
   else

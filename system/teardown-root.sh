@@ -36,8 +36,8 @@ rm -f /etc/sddm.conf.d/20-omaface.conf
 echo "Stopping the service"
 systemctl disable --now omaface.socket >/dev/null 2>&1 || true
 rm -rf /run/omaface
-# The libcamera media devices drop-in (camera-access), if there was one.
-rm -f /etc/systemd/system/omaface@.service.d/50-libcamera.conf
+# The media devices drop-in (camera-access), if there was one.
+rm -f /etc/systemd/system/omaface@.service.d/50-camera.conf
 rmdir /etc/systemd/system/omaface@.service.d 2>/dev/null || true
 
 if (( keep )); then

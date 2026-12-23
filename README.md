@@ -169,7 +169,7 @@ with libcamera installed (`sudo pacman -S libcamera libcamera-ipa`, then
 `./install.sh` or rebuild the package), it reads these cameras through
 libcamera, installed service included. It looks there last:
 
-1. an IR camera, the usual way
+1. an IR camera, the usual way (or behind a Snapdragon camera pipeline, below)
 2. a regular webcam, the usual way
 3. through libcamera: an IR camera first, then the front camera
 
@@ -195,6 +195,21 @@ The color webcam on the Snapdragon Lenovo Yoga Slim 7x shows up through
 libcamera too, so this should read it, but that is not tested on the Yoga
 yet. Run under `libcamerify`, omaFace leaves libcamera to it and reads the
 camera's XR24 pictures through V4L2 instead.
+
+### IR cameras behind a camera pipeline (Snapdragon X)
+
+On Snapdragon X laptops the IR camera is not a USB camera: its sensor sits in
+Qualcomm's camera pipeline (CAMSS), and the video device only gives pictures
+once the sensor is linked through to it. omaFace finds a greyscale sensor
+there, links it to the second capture path (the first one is libcamera's, for
+the colour camera), and reads it like any IR camera. If the board describes
+the IR light as the sensor's flash, omaFace switches it on while it scans and
+off afterwards.
+
+Tested on the Lenovo Yoga Slim 7x (83ED), whose ST VD55G0 IR sensor needs
+Omarchy's `linux-omarchy-dtbs` with the camera described
+([omacom/omarchy-pkgs#5691](https://github.com/omacom/omarchy-pkgs/pull/5691));
+`omaface cameras` should list `vd55g0` as used by omaFace.
 
 ## How it works
 

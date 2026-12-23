@@ -23,7 +23,10 @@
 #include "omaface/core.hpp"
 
 #include <linux/usb/video.h>
+#include <linux/media.h>
+#include <linux/media-bus-format.h>
 #include <linux/uvcvideo.h>
+#include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
 #include <systemd/sd-login.h>
 #include <poll.h>
@@ -35,6 +38,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -176,6 +180,10 @@ struct CameraInfo {
   int rotate = 0; // from the config: frames are turned upright by this much
   bool libcamera = false;  // read through libcamera: `path` is libcamera:<id>
   std::string format;      // libcamera: what it can deliver (for `omaface cameras`)
+  // A sensor behind a media-controller pipeline (see findPipelineCamera).
+  bool mplane = false;
+  std::string media, mediaDriver;
+  uint32_t sensor = 0;
 };
 
 bool xioctl(int fd, unsigned long req, void* arg) {
@@ -277,6 +285,299 @@ bool inspectDevice(const std::string& path, CameraInfo& out, bool forced = false
   return ok;
 }
 
+// ------------------------------------------------------- media pipelines
+//
+// On some ARM laptops (Qualcomm CAMSS: Snapdragon X machines such as the
+// Lenovo Yoga Slim 7x and the Surface Pro 11) the IR camera is not a UVC
+// device. Its sensor is an entity in a media-controller graph, and a video
+// node only delivers frames once the sensor is linked through the receiver to
+// that node and every pad on the way has the same format. The nodes are also
+// multiplanar. This finds a monochrome sensor in such a graph, plans a route
+// to a video node, and sets the route up before a scan.
+
+bool monoCode(uint32_t code) {
+  return code == MEDIA_BUS_FMT_Y8_1X8 || code == MEDIA_BUS_FMT_Y10_1X10 ||
+         code == MEDIA_BUS_FMT_Y12_1X12 || code == MEDIA_BUS_FMT_Y14_1X14 ||
+         code == MEDIA_BUS_FMT_Y16_1X16;
+}
+
+struct MediaGraph {
+  int fd = -1;
+  std::vector<media_v2_entity> entities;
+  std::vector<media_v2_interface> interfaces;
+  std::vector<media_v2_pad> pads;
+  std::vector<media_v2_link> links;
+
+  MediaGraph() = default;
+  MediaGraph(const MediaGraph&) = delete;
+  MediaGraph& operator=(const MediaGraph&) = delete;
+  ~MediaGraph() { if (fd >= 0) ::close(fd); }
+
+  bool open(const std::string& path, const char* driver) {
+    fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    media_device_info info{};
+    if (!xioctl(fd, MEDIA_IOC_DEVICE_INFO, &info) || strcmp(info.driver, driver) != 0) return false;
+    media_v2_topology t{};
+    if (!xioctl(fd, MEDIA_IOC_G_TOPOLOGY, &t)) return false;
+    entities.resize(t.num_entities);
+    interfaces.resize(t.num_interfaces);
+    pads.resize(t.num_pads);
+    links.resize(t.num_links);
+    t.ptr_entities = reinterpret_cast<uintptr_t>(entities.data());
+    t.ptr_interfaces = reinterpret_cast<uintptr_t>(interfaces.data());
+    t.ptr_pads = reinterpret_cast<uintptr_t>(pads.data());
+    t.ptr_links = reinterpret_cast<uintptr_t>(links.data());
+    if (!xioctl(fd, MEDIA_IOC_G_TOPOLOGY, &t)) return false;
+    // The graph may have shrunk between the two calls.
+    entities.resize(std::min<size_t>(entities.size(), t.num_entities));
+    interfaces.resize(std::min<size_t>(interfaces.size(), t.num_interfaces));
+    pads.resize(std::min<size_t>(pads.size(), t.num_pads));
+    links.resize(std::min<size_t>(links.size(), t.num_links));
+    return true;
+  }
+
+  const media_v2_entity* entity(uint32_t id) const {
+    for (auto& e : entities) if (e.id == id) return &e;
+    return nullptr;
+  }
+  const media_v2_pad* pad(uint32_t id) const {
+    for (auto& p : pads) if (p.id == id) return &p;
+    return nullptr;
+  }
+  // The entity's pads that are sources (or sinks), in pad order.
+  std::vector<const media_v2_pad*> padsOf(uint32_t entityId, uint32_t flag) const {
+    std::vector<const media_v2_pad*> out;
+    for (auto& p : pads) if (p.entity_id == entityId && (p.flags & flag)) out.push_back(&p);
+    std::sort(out.begin(), out.end(), [](auto* a, auto* b) { return a->index < b->index; });
+    return out;
+  }
+  static bool dataLink(const media_v2_link& l) {
+    return (l.flags & MEDIA_LNK_FL_LINK_TYPE) == MEDIA_LNK_FL_DATA_LINK;
+  }
+  // The sink pads a source pad can feed, ordered by the entity they belong to.
+  std::vector<const media_v2_pad*> sinksOf(uint32_t sourcePad) const {
+    std::vector<const media_v2_pad*> out;
+    for (auto& l : links) {
+      if (!dataLink(l) || l.source_id != sourcePad) continue;
+      if (auto* p = pad(l.sink_id)) out.push_back(p);
+    }
+    std::sort(out.begin(), out.end(), [](auto* a, auto* b) { return a->entity_id < b->entity_id; });
+    return out;
+  }
+
+  // The /dev node of an entity, found by its device number.
+  std::string devnode(uint32_t entityId) const {
+    for (auto& l : links) {
+      if ((l.flags & MEDIA_LNK_FL_LINK_TYPE) != MEDIA_LNK_FL_INTERFACE_LINK || l.sink_id != entityId) continue;
+      for (auto& i : interfaces) {
+        if (i.id != l.source_id) continue;
+        const char* stem = i.intf_type == MEDIA_INTF_T_V4L_VIDEO ? "/dev/video"
+                         : i.intf_type == MEDIA_INTF_T_V4L_SUBDEV ? "/dev/v4l-subdev" : nullptr;
+        if (!stem) continue;
+        for (int n = 0; n < 256; n++) {
+          std::string path = stem + std::to_string(n);
+          struct stat st{};
+          if (stat(path.c_str(), &st) == 0 && S_ISCHR(st.st_mode) &&
+              major(st.st_rdev) == i.devnode.major && minor(st.st_rdev) == i.devnode.minor)
+            return path;
+        }
+      }
+    }
+    return {};
+  }
+
+  bool setLink(const media_v2_pad& source, const media_v2_pad& sink, bool on) const {
+    media_link_desc d{};
+    d.source.entity = source.entity_id;
+    d.source.index = source.index;
+    d.sink.entity = sink.entity_id;
+    d.sink.index = sink.index;
+    d.flags = on ? MEDIA_LNK_FL_ENABLED : 0;
+    return xioctl(fd, MEDIA_IOC_SETUP_LINK, &d);
+  }
+
+  // Make `source` feed only `sink`, and `sink` take only `source`. A receiver
+  // can feed one decoder at a time, and libcamera links every sensor it finds
+  // to the first decoder when it starts, so that link has to go first.
+  bool route(const media_v2_pad& source, const media_v2_pad& sink) const {
+    for (auto& l : links) {
+      if (!dataLink(l) || (l.flags & MEDIA_LNK_FL_IMMUTABLE) || !(l.flags & MEDIA_LNK_FL_ENABLED)) continue;
+      if (l.source_id == source.id && l.sink_id == sink.id) continue;
+      if (l.source_id != source.id && l.sink_id != sink.id) continue;
+      auto* from = pad(l.source_id);
+      auto* to = pad(l.sink_id);
+      if (from && to && !setLink(*from, *to, false)) return false;
+    }
+    for (auto& l : links)
+      if (dataLink(l) && l.sink_id == sink.id && l.source_id == source.id && (l.flags & MEDIA_LNK_FL_IMMUTABLE))
+        return true;
+    return setLink(source, sink, true);
+  }
+};
+
+// Sensor -> receiver (CSIPHY) -> decoder (CSID) -> raw dump (VFE RDI) -> video.
+struct MediaRoute {
+  std::vector<std::pair<const media_v2_pad*, const media_v2_pad*>> hops;  // source pad, sink pad
+  std::string video;
+};
+
+// Where a stage can go next, there are several of each (CSID0..n, VFE0..n).
+// The first of each is what libcamera takes for the colour camera, so take the
+// second when there is one: the two cameras then do not share a path.
+const media_v2_pad* pickNext(const std::vector<const media_v2_pad*>& sinks) {
+  if (sinks.empty()) return nullptr;
+  return sinks[sinks.size() > 1 ? 1 : 0];
+}
+
+bool planRoute(const MediaGraph& g, uint32_t sensor, MediaRoute& r) {
+  uint32_t at = sensor;
+  for (int hop = 0; hop < 6; hop++) {
+    auto sources = g.padsOf(at, MEDIA_PAD_FL_SOURCE);
+    if (sources.empty()) return false;
+    auto sinks = g.sinksOf(sources[0]->id);
+    // The sensor's own link is fixed; later stages have a choice, and the
+    // choice does not follow whatever is linked now, so a scan always takes
+    // the same path (route() frees it first).
+    const media_v2_pad* next = hop == 0 ? (sinks.empty() ? nullptr : sinks[0]) : pickNext(sinks);
+    if (!next) return false;
+    r.hops.push_back({sources[0], next});
+    at = next->entity_id;
+    auto* e = g.entity(at);
+    if (e && e->function == MEDIA_ENT_F_IO_V4L) {
+      r.video = g.devnode(at);
+      return !r.video.empty();
+    }
+  }
+  return false;
+}
+
+bool setPadFormat(const MediaGraph& g, const media_v2_pad& pad, uint32_t code, uint32_t w, uint32_t h) {
+  std::string node = g.devnode(pad.entity_id);
+  if (node.empty()) return false;
+  int fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC);
+  if (fd < 0) return false;
+  v4l2_subdev_format f{};
+  f.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+  f.pad = pad.index;
+  f.format.width = w;
+  f.format.height = h;
+  f.format.code = code;
+  f.format.field = V4L2_FIELD_NONE;
+  bool ok = xioctl(fd, VIDIOC_SUBDEV_S_FMT, &f) && f.format.code == code &&
+            f.format.width == w && f.format.height == h;
+  ::close(fd);
+  return ok;
+}
+
+// Whether the sensor is monochrome with an 8-bit output, and its frame size.
+bool monoSensor(const std::string& node, uint32_t& w, uint32_t& h) {
+  int fd = ::open(node.c_str(), O_RDWR | O_CLOEXEC);
+  if (fd < 0) return false;
+  bool y8 = false, colour = false;
+  v4l2_subdev_mbus_code_enum c{};
+  c.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+  for (c.index = 0; xioctl(fd, VIDIOC_SUBDEV_ENUM_MBUS_CODE, &c); c.index++) {
+    if (c.code == MEDIA_BUS_FMT_Y8_1X8) y8 = true;
+    else if (!monoCode(c.code)) colour = true;
+  }
+  bool ok = y8 && !colour;
+  if (ok) {
+    v4l2_subdev_frame_size_enum s{};
+    s.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+    s.code = MEDIA_BUS_FMT_Y8_1X8;
+    v4l2_subdev_format f{};
+    f.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+    for (s.index = 0; xioctl(fd, VIDIOC_SUBDEV_ENUM_FRAME_SIZE, &s); s.index++) {
+      if (s.max_width == 640 && s.max_height == 480) { w = 640; h = 480; break; }
+      if (!w || (s.max_width % 16 == 0 && s.max_width > w)) { w = s.max_width; h = s.max_height; }
+    }
+    if (!w) {
+      if (xioctl(fd, VIDIOC_SUBDEV_G_FMT, &f)) { w = f.format.width; h = f.format.height; }
+      else ok = false;
+    }
+  }
+  ::close(fd);
+  return ok && w && h;
+}
+
+const char* const kPipelineDrivers[] = {"qcom-camss"};
+
+bool findPipelineCamera(CameraInfo& out) {
+  for (int i = 0; i < 8; i++) {
+    std::string media = "/dev/media" + std::to_string(i);
+    for (const char* driver : kPipelineDrivers) {
+      MediaGraph g;
+      if (!g.open(media, driver)) continue;
+      for (auto& e : g.entities) {
+        if (e.function != MEDIA_ENT_F_CAM_SENSOR) continue;
+        uint32_t w = 0, h = 0;
+        MediaRoute r;
+        if (!monoSensor(g.devnode(e.id), w, h) || !planRoute(g, e.id, r)) continue;
+        out = CameraInfo{};
+        out.path = r.video;
+        out.card = e.name;
+        out.fourcc = V4L2_PIX_FMT_GREY;
+        out.width = w;
+        out.height = h;
+        out.score = 4;
+        out.ir = true;
+        out.mplane = true;
+        out.media = media;
+        out.mediaDriver = driver;
+        out.sensor = e.id;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Link the sensor through to its video node and give every pad the format.
+// Returns the flash entity's node, if the graph has an illuminator.
+bool preparePipeline(const CameraInfo& info, std::string& flash, std::string& err) {
+  MediaGraph g;
+  MediaRoute r;
+  if (!g.open(info.media, info.mediaDriver.c_str()) || !planRoute(g, info.sensor, r) || r.video != info.path) {
+    err = "camera pipeline not found";
+    return false;
+  }
+  for (auto& hop : r.hops) {
+    if (g.route(*hop.first, *hop.second)) continue;
+    err = errno == EBUSY ? "camera busy" : "camera pipeline link failed";
+    return false;
+  }
+  for (size_t i = 0; i < r.hops.size(); i++) {
+    // The last sink is the video node itself, which takes its format below.
+    bool last = i + 1 == r.hops.size();
+    if (setPadFormat(g, *r.hops[i].first, MEDIA_BUS_FMT_Y8_1X8, info.width, info.height) &&
+        (last || setPadFormat(g, *r.hops[i].second, MEDIA_BUS_FMT_Y8_1X8, info.width, info.height)))
+      continue;
+    err = errno == EBUSY ? "camera busy" : "camera pipeline refused the format";
+    return false;
+  }
+  for (auto& e : g.entities)
+    if (e.function == MEDIA_ENT_F_FLASH) { flash = g.devnode(e.id); break; }
+  return true;
+}
+
+// The IR illuminator of a pipeline camera: a flash LED the media graph lists
+// (device tree `flash-leds` on the sensor). Nothing lights it by itself, so
+// it is switched to torch for the scan and off again afterwards.
+void setTorch(int fd, bool on) {
+  if (fd < 0) return;
+  if (on) {
+    v4l2_queryctrl q{};
+    q.id = V4L2_CID_FLASH_TORCH_INTENSITY;
+    if (xioctl(fd, VIDIOC_QUERYCTRL, &q)) {
+      v4l2_control level{V4L2_CID_FLASH_TORCH_INTENSITY, q.maximum};
+      xioctl(fd, VIDIOC_S_CTRL, &level);
+    }
+  }
+  v4l2_control mode{V4L2_CID_FLASH_LED_MODE, on ? V4L2_FLASH_LED_MODE_TORCH : V4L2_FLASH_LED_MODE_NONE};
+  xioctl(fd, VIDIOC_S_CTRL, &mode);
+}
+
 // A camera only libcamera can read (see libcamera-source.h). `wanted`: ""
 // for the automatic choice, front, back, external, ir, or a camera id.
 bool findLibcamera(bool colour, const std::string& wanted, CameraInfo& out) {
@@ -315,6 +616,9 @@ bool findDevice(const Config& cfg, CameraInfo& out) {
     any = true;
   }
   if (any) return true;
+  // No UVC IR camera: an IR sensor behind a media pipeline (Snapdragon)
+  // comes next, before any colour webcam.
+  if (findPipelineCamera(out)) return true;
   // No IR camera that V4L2 can read. The regular webcam comes next; only when
   // there is none either, a camera that only libcamera can read (an infrared
   // one before a colour one, and colour only with rgb_fallback).
@@ -363,24 +667,45 @@ class Camera {
       meterable_ = false;
       return true;
     }
+    std::string flash;
+    if (info.mplane && !preparePipeline(info, flash, err)) return false;
     fd_ = ::open(info.path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (fd_ < 0) { err = std::string("cannot open camera: ") + strerror(errno); return false; }
 
+    type_ = info.mplane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE;
     v4l2_format fmt{};
-    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    fmt.fmt.pix.width = info.width;
-    fmt.fmt.pix.height = info.height;
-    fmt.fmt.pix.pixelformat = info.fourcc;
-    fmt.fmt.pix.field = V4L2_FIELD_ANY;
-    if (!xioctl(fd_, VIDIOC_S_FMT, &fmt) || fmt.fmt.pix.pixelformat != info.fourcc) {
-      err = errno == EBUSY ? "camera busy" : "camera refused the " + fourccName(info.fourcc) + " format";
-      return false;
+    fmt.type = type_;
+    size_t bytesPerLine = 0;
+    if (info.mplane) {
+      fmt.fmt.pix_mp.width = info.width;
+      fmt.fmt.pix_mp.height = info.height;
+      fmt.fmt.pix_mp.pixelformat = info.fourcc;
+      fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
+      fmt.fmt.pix_mp.num_planes = 1;
+      if (!xioctl(fd_, VIDIOC_S_FMT, &fmt) || fmt.fmt.pix_mp.pixelformat != info.fourcc ||
+          fmt.fmt.pix_mp.num_planes != 1) {
+        err = errno == EBUSY ? "camera busy" : "camera refused the " + fourccName(info.fourcc) + " format";
+        return false;
+      }
+      width_ = fmt.fmt.pix_mp.width;
+      height_ = fmt.fmt.pix_mp.height;
+      bytesPerLine = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+    } else {
+      fmt.fmt.pix.width = info.width;
+      fmt.fmt.pix.height = info.height;
+      fmt.fmt.pix.pixelformat = info.fourcc;
+      fmt.fmt.pix.field = V4L2_FIELD_ANY;
+      if (!xioctl(fd_, VIDIOC_S_FMT, &fmt) || fmt.fmt.pix.pixelformat != info.fourcc) {
+        err = errno == EBUSY ? "camera busy" : "camera refused the " + fourccName(info.fourcc) + " format";
+        return false;
+      }
+      width_ = fmt.fmt.pix.width;
+      height_ = fmt.fmt.pix.height;
+      bytesPerLine = fmt.fmt.pix.bytesperline;
     }
     fourcc_ = info.fourcc;
     ir_ = info.ir;
     rotate_ = info.rotate;
-    width_ = fmt.fmt.pix.width;
-    height_ = fmt.fmt.pix.height;
     // NV12 halves the colour both ways, so it only decodes at an even size.
     if (fourcc_ == V4L2_PIX_FMT_NV12 && (width_ % 2 || height_ % 2)) {
       err = "camera gave an odd NV12 size";
@@ -390,7 +715,7 @@ class Camera {
     bytesPerPixel_ = (fourcc_ == V4L2_PIX_FMT_GREY || fourcc_ == V4L2_PIX_FMT_NV12) ? 1
                    : fourcc_ == V4L2_PIX_FMT_XBGR32 ? 4 : 2;
     const size_t rowBytes = size_t(width_) * bytesPerPixel_;
-    stride_ = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : rowBytes;
+    stride_ = bytesPerLine ? bytesPerLine : rowBytes;
     if (!width_ || !height_ || (fourcc_ != V4L2_PIX_FMT_MJPEG && stride_ < rowBytes)) {
       err = "camera returned invalid frame dimensions or stride";
       return false;
@@ -398,7 +723,7 @@ class Camera {
 
     v4l2_requestbuffers req{};
     req.count = 4;
-    req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    req.type = type_;
     req.memory = V4L2_MEMORY_MMAP;
     if (!xioctl(fd_, VIDIOC_REQBUFS, &req) || req.count < 2) {
       err = errno == EBUSY ? "camera busy" : "camera buffer request failed";
@@ -406,22 +731,28 @@ class Camera {
     }
     for (uint32_t i = 0; i < req.count; i++) {
       v4l2_buffer buf{};
-      buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-      buf.memory = V4L2_MEMORY_MMAP;
+      v4l2_plane plane{};
+      prepare(buf, plane);
       buf.index = i;
       if (!xioctl(fd_, VIDIOC_QUERYBUF, &buf)) { err = "camera buffer query failed"; return false; }
-      void* p = mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, buf.m.offset);
+      size_t length = mplane() ? plane.length : buf.length;
+      off_t offset = mplane() ? plane.m.mem_offset : buf.m.offset;
+      void* p = mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, offset);
       if (p == MAP_FAILED) { err = "camera mmap failed"; return false; }
-      buffers_.push_back({p, buf.length});
+      buffers_.push_back({p, length});
       if (!xioctl(fd_, VIDIOC_QBUF, &buf)) { err = "camera queue failed"; return false; }
     }
-    if (ir_) lightOn(info.path);
-    v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ir_ && !info.mplane) lightOn(info.path);
+    int type = int(type_);
     if (!xioctl(fd_, VIDIOC_STREAMON, &type)) {
       err = errno == EBUSY ? "camera busy" : "camera stream failed";
       return false;
     }
     streaming_ = true;
+    if (!flash.empty()) {
+      flashFd_ = ::open(flash.c_str(), O_RDWR | O_CLOEXEC);
+      setTorch(flashFd_, true);
+    }
     // Until a face is found: where the last one was (the camera keeps the
     // region between scans), or the first time, the middle of the frame.
     if (ir_) {
@@ -502,9 +833,10 @@ class Camera {
     do r = poll(&p, 1, timeoutMs); while (r < 0 && errno == EINTR);
     if (r <= 0) return false;
     v4l2_buffer buf{};
-    buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    buf.memory = V4L2_MEMORY_MMAP;
+    v4l2_plane plane{};
+    prepare(buf, plane);
     if (!xioctl(fd_, VIDIOC_DQBUF, &buf)) return false;
+    if (mplane()) buf.bytesused = plane.bytesused;
     bool ok = fourcc_ == V4L2_PIX_FMT_MJPEG ? buf.bytesused > 0
             : fourcc_ == V4L2_PIX_FMT_NV12 ? buf.bytesused >= stride_ * (size_t(height_) * 3 / 2 - 1) + width_
             : buf.bytesused >= stride_ * (height_ - 1) + size_t(width_) * bytesPerPixel_;
@@ -705,8 +1037,13 @@ class Camera {
   void close() {
     lc_.reset();
     if (fd_ < 0) return;
+    if (flashFd_ >= 0) {
+      setTorch(flashFd_, false);
+      ::close(flashFd_);
+      flashFd_ = -1;
+    }
     if (streaming_) {
-      v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+      int type = int(type_);
       xioctl(fd_, VIDIOC_STREAMOFF, &type);
       streaming_ = false;
     }
@@ -717,8 +1054,22 @@ class Camera {
   }
 
  private:
+  bool mplane() const { return type_ == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE; }
+  // A multiplanar node describes each buffer through a plane array; these
+  // single-plane formats use one entry.
+  void prepare(v4l2_buffer& buf, v4l2_plane& plane) const {
+    buf.type = type_;
+    buf.memory = V4L2_MEMORY_MMAP;
+    if (mplane()) {
+      buf.m.planes = &plane;
+      buf.length = 1;
+    }
+  }
+
   int fd_ = -1;
   std::unique_ptr<LibcameraSource> lc_;
+  int flashFd_ = -1;  // the illuminator of a pipeline camera, lit while streaming
+  uint32_t type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   bool streaming_ = false;
   uint32_t fourcc_ = V4L2_PIX_FMT_GREY;
   bool ir_ = true;
@@ -1654,8 +2005,12 @@ int probe(bool webcam) {
   if (webcam) cfg.rgbFallback = true;
   CameraInfo info;
   if (!findCamera(cfg, info)) { printf("none\n"); return 1; }
-  printf("%s\t%s\t%ux%u\t%s\t%s\n", info.path.c_str(), info.card.c_str(), info.width, info.height,
-         info.libcamera ? "libcamera" : fourccName(info.fourcc).c_str(), info.ir ? "ir" : "webcam");
+  // The last column says what the service must reach besides V4L2 nodes
+  // (camera-access): libcamera's devices, the media devices of a camera
+  // pipeline, or nothing.
+  printf("%s\t%s\t%ux%u\t%s\t%s\t%s\n", info.path.c_str(), info.card.c_str(), info.width, info.height,
+         info.libcamera ? "libcamera" : fourccName(info.fourcc).c_str(), info.ir ? "ir" : "webcam",
+         info.libcamera ? "libcamera" : info.mplane ? "media" : "v4l2");
   return 0;
 }
 
@@ -1688,6 +2043,12 @@ int listCameras() {
                         : inspectDevice(path, info) ? "IR candidate"
                         : "colour camera, not used";
     printf("%s\t%s\t%s\t%s\n", path.c_str(), reinterpret_cast<const char*>(cap.card), formats.c_str(), verdict.c_str());
+    shown++;
+  }
+  CameraInfo pipe;
+  if (findPipelineCamera(pipe)) {
+    std::string verdict = have && chosen.path == pipe.path ? "used by omaFace" : "IR candidate";
+    printf("%s\t%s\t%s\t%s\n", pipe.path.c_str(), pipe.card.c_str(), fourccName(pipe.fourcc).c_str(), verdict.c_str());
     shown++;
   }
   // The cameras libcamera reads (in a build with it), named as device= takes them.
