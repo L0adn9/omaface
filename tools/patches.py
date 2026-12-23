@@ -672,20 +672,35 @@ POLKIT = [
     ),
     (
         "    Rectangle {\n      width: Math.min(justificationText.implicitWidth",
-        """    Text {
+        """    // On its own pill like the heading above the card, so whatever window is
+    // behind the dialog can't run through it; Cancel goes below it.
+    Rectangle {
+      id: faceHint
       anchors.horizontalCenter: card.horizontalCenter
       anchors.top: card.bottom
       anchors.topMargin: Style.space(10)
       visible: root.fingerprintMode && root.faceConfigured && (root.faceState === "choose" || root.faceState === "scanning")
-      text: root.faceState === "choose" ? "Enter or click for omaFace  \u00b7  type for password"
-        : root.faceLive === "turn-left" ? "\u2190  Turn your head left"
-        : root.faceLive === "turn-right" ? "Turn your head right  \u2192"
-        : root.faceLive === "turn-back" ? "Face the camera again"
-        : "Look at the screen"
-      color: root.foreground
-      opacity: 0.7
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      width: Math.min(Math.ceil(faceHintText.implicitWidth) + Style.space(24), panel.width - Style.gapsOut * 2)
+      height: Math.max(Style.space(28), Math.ceil(faceHintText.implicitHeight) + Style.space(10))
+      radius: root.cornerRadius
+      color: root.background
+
+      Text {
+        id: faceHintText
+        anchors.centerIn: parent
+        width: Math.min(implicitWidth, parent.width - Style.space(24))
+        textFormat: Text.PlainText
+        elide: Text.ElideRight
+        text: root.faceState === "choose" ? "Enter or click for omaFace  \u00b7  type for password"
+          : root.faceLive === "turn-left" ? "\u2190  Turn your head left"
+          : root.faceLive === "turn-right" ? "Turn your head right  \u2192"
+          : root.faceLive === "turn-back" ? "Face the camera again"
+          : "Look at the screen"
+        color: root.foreground
+        opacity: 0.7
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
     }
 
     Rectangle {
@@ -822,6 +837,12 @@ POLKIT_46 = _replace(
     (
         "  readonly property bool dialogVisible: (polkitAgent.isActive && !dismissed) || driveDevice !== \"\"\n",
         "  readonly property bool dialogVisible: (polkitAgent.isActive && !dismissed) || driveDevice !== \"\" || faceClosing\n",
+    ),
+    # Cancel shows up under the card when the pointer moves, where the face
+    # hint is: put it below the hint instead of on top of it.
+    (
+        "      anchors.top: card.bottom\n      anchors.topMargin: Style.space(10)\n      radius: root.cornerRadius\n      color: cancelMouse.containsMouse",
+        "      anchors.top: faceHint.visible ? faceHint.bottom : card.bottom\n      anchors.topMargin: faceHint.visible ? Style.space(6) : Style.space(10)\n      radius: root.cornerRadius\n      color: cancelMouse.containsMouse",
     ),
     # The coding agent's icon is in Omarchy's agents plugin, which is not
     # next to this copy of the dialog.
