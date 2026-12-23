@@ -5,6 +5,7 @@ pkgbase = omaface
 	url = https://github.com/L0adn9/omaface
 	install = omaface.install
 	arch = x86_64
+	arch = aarch64
 	license = MIT
 	license = Apache-2.0
 	makedepends = pkgconf
